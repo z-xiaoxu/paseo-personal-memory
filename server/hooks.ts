@@ -9,6 +9,7 @@ import {
 } from "../shared/contracts";
 import {
   MEMORY_AGENT_ID_METADATA_KEY,
+  MEMORY_EXTRACTOR_AGENT_LABEL,
   type PersonalMemoryPluginSettings,
 } from "../shared/settings";
 import type { WorkspaceProjectResolver } from "./project-resolver";
@@ -160,6 +161,10 @@ export function registerMemoryHooks({
       installLivePlacementResolver(paseo);
 
       if (request.purpose === "history") {
+        return;
+      }
+      if (request.labels[MEMORY_EXTRACTOR_AGENT_LABEL] === "true") {
+        // Internal background memory organizer agent: never attach memory tools or prompts to prevent recursion!
         return;
       }
 
@@ -512,6 +517,11 @@ export function registerMemoryHooks({
         expectedWorkspaceId: startRecord.workspaceId,
         signal: context.signal,
         expectedArchiveEpoch,
+        runtimeContext: {
+          paseo: context.paseo,
+          sourceProvider: event.agent.provider,
+          sourceCwd: event.agent.cwd,
+        },
       });
 
       if (!context.signal?.aborted && result.stored > 0 && getSettings().showTimelineNotices) {

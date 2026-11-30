@@ -17,7 +17,6 @@ import {
   runSlashCommandRpc,
   searchMemoriesRpc,
   setComposerModeRpc,
-  testExtractorRpc,
   updateStoreSettingsRpc,
   updateSummaryRpc,
   type MemoryTimelineNotice,
@@ -34,7 +33,6 @@ import { effectiveMemoryStatus, memoryScopeKey } from "./core/model";
 import { parseMemoryCommand } from "./core/policy";
 import { retrieveRelevantMemoryMatches } from "./core/retrieval";
 import type { WorkspaceProjectResolver } from "./project-resolver";
-import { testOpenAICompatibleConnection } from "./service/extractor";
 import type { MemoryService } from "./service/memory-service";
 import { parseAgentMemoryMode, resolveConsistentLiveAgentSnapshot } from "./tools";
 
@@ -717,10 +715,6 @@ export function registerMemoryRpcs(options: {
     }
     return { ok: true, message: reply, mode: result.context.mode, appendedTimeline: true };
   });
-
-  server.handle(testExtractorRpc, async ({ baseUrl, apiKey, model }) =>
-    testOpenAICompatibleConnection({ baseUrl, apiKey, model }),
-  );
 
   server.handle(memoryChangesSubscription, (_input, { push, signal }) => {
     try {

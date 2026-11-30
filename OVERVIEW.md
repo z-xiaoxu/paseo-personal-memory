@@ -8,15 +8,18 @@ Personal Memory stores durable user preferences, repository conventions, archite
 
 When Paseo opens an interactive agent session, the plugin injects scoped memory instructions (without creating disk files when a session is in `read-only` or `off` mode), attaches five native tools to primary agents (`memory_search`, `memory_read`, `memory_save`, `memory_feedback`, `memory_forget`), and attaches three tools (`memory_search`, `memory_read`, `memory_save`) to subagents and background helpers.
 
-After a primary agent completes an eligible turn, the plugin asynchronously extracts durable memories using a local offline heuristic extractor by default or an optional local loopback OpenAI-compatible endpoint configured in plugin settings. Subagents and background helpers skip automatic extraction and share discoveries explicitly by calling `memory_save`.
+Memory organization reuses the conversation's own Paseo agent capabilities with two modes:
 
-When a workspace is archived, high-value workspace decisions, explicit saves, and helpful notes can be promoted to project scope while temporary collaboration notes expire automatically.
+- Inline agent stewardship (default): primary agents proactively call `memory_save` and `memory_feedback` during normal turns when durable preferences, repository rules, or decisions emerge, with a local explicit-request fallback after each turn.
+- Background same-provider organizer (optional): after substantive primary-agent turns, the plugin launches a hidden, auto-archiving Paseo background agent using the same provider as the conversation to summarize and update durable memories asynchronously.
+
+Subagents and background helpers skip automatic turn extraction and share discoveries explicitly by calling `memory_save`. When a workspace is archived, high-value workspace decisions, explicit saves, and helpful notes can be promoted to project scope while temporary collaboration notes expire automatically.
 
 ## Setup
 
-No remote service, account, or external database is required. The plugin runs inside the local Paseo daemon on macOS, Linux, and Windows and requires Paseo 0.17.6 or later.
+No external database, standalone server, or separate local model daemon is required. The plugin runs inside the local Paseo daemon on macOS, Linux, and Windows and requires Paseo 0.17.6 or later.
 
-Optional settings in Settings > Plugins > Personal Memory control AES-256-GCM at-rest encryption, retention policies, automatic workspace promotion on archive, timeline notices, and an optional local loopback OpenAI-compatible extractor endpoint.
+Optional settings in Settings > Plugins > Personal Memory control the memory organizer mode (`agent-inline` or `agent-background`), AES-256-GCM at-rest encryption, retention policies, automatic workspace promotion on archive, and timeline notices.
 
 ## Capabilities and limits
 
@@ -24,4 +27,4 @@ Optional settings in Settings > Plugins > Personal Memory control AES-256-GCM at
 - Registers `workspace.create.after`, `workspace.archive.after`, `agent.create.after`, `agent.open.before`, `agent.turn.before`, `agent.turn.after`, `agent.close.after`, and `agent.archive.after` hooks.
 - Attaches native agent tools for searching, reading, saving, and (on primary agents) rating or forgetting visible memories.
 - Provides a sidebar Memory screen, a workspace Shared Memory panel, a composer memory-mode control, `/memory` slash commands, and a plugin settings screen across desktop, web, and mobile clients.
-- Never sends data to remote servers; the optional OpenAI-compatible extractor accepts only pinned local loopback addresses (`127.0.0.0/8`, `localhost`, or `[::1]`) without proxy inheritance or redirect following.
+- Stores all memory data strictly on local disk and never sends data to external third-party memory backends; background organization mode runs solely through the user's already-configured Paseo agent provider.

@@ -197,6 +197,7 @@ export function buildMemoryTotalSystemPrompt(
     projectId?: string;
     workspaceId?: string;
     isSubagent?: boolean;
+    proactiveStewardship?: boolean;
   },
 ): string {
   const scopeParts = ["Global"];
@@ -216,7 +217,13 @@ export function buildMemoryTotalSystemPrompt(
 
   const collaborationNote = options?.isSubagent
     ? "Subagent collaboration rule: automatic extraction is disabled for subagents. When you discover durable project facts, architectural decisions, API contracts, or root causes that help the main agent or sibling subagents, explicitly call `memory_save` (use scope `workspace` for current-task findings or `project` for repo-wide decisions)."
-    : "Multi-agent shared memory tools (`memory_search`, `memory_read`, `memory_save`, `memory_feedback`, `memory_forget`) are available to coordinate across agents in this workspace and project.";
+    : options?.proactiveStewardship === false
+      ? "Multi-agent shared memory tools (`memory_search`, `memory_read`, `memory_save`, `memory_feedback`, `memory_forget`) are available. Proactive auto-saving is currently paused in settings—only call `memory_save` when the user explicitly asks you to remember something."
+      : [
+          "Active memory stewardship (primary agent): Use your own judgment during normal conversation to maintain shared memory—even when the user does not explicitly say 'remember this'.",
+          "When the user states a durable personal preference, recurring workflow habit, repository convention, architectural decision, environment constraint, or verified root cause, proactively call `memory_save` in the same turn (use `global` for cross-project personal preferences, `project` for repository rules/decisions, or `workspace` for current-task notes shared with subagents).",
+          "When new facts invalidate or supersede an existing memory, call `memory_feedback` (`outdated` or `incorrect`) or save the updated rule. Never save secrets, credentials, one-off questions, or transient command errors.",
+        ].join("\n");
 
   if (options?.encryptedAtRest) {
     return [

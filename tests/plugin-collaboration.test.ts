@@ -19,11 +19,16 @@ import { createChangeBroadcaster, registerMemoryRpcs } from "../server/rpc";
 import {
   HeuristicMemoryExtractor,
   OpenAICompatibleExtractor,
+  PaseoAgentMemoryExtractor,
   testOpenAICompatibleConnection,
 } from "../server/service/extractor";
 import { MemoryService } from "../server/service/memory-service";
 import { createMemoryAgentTools } from "../server/tools";
-import { PersonalMemorySettingsSchema } from "../shared/settings";
+import {
+  MEMORY_EXTRACTOR_AGENT_LABEL,
+  personalMemorySettings,
+  PersonalMemorySettingsSchema,
+} from "../shared/settings";
 
 const tempDirs: string[] = [];
 
@@ -1554,5 +1559,177 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     );
     expect(midSaveOut.isError).toBe(true);
     expect(midSaveSvc.getState().details).toEqual([]);
+  });
+
+  it("organizes memories with same-provider Paseo background agent, prevents extractor recursion, injects active primary-agent stewardship, and migrates legacy settings", async () => {
+    // 1. Legacy v1/v2 settings migrate cleanly to agent-inline / agent-background
+    expect(
+      personalMemorySettings.migrate?.(
+        {
+          extractorMode: "heuristic",
+          promoteWorkspaceOnArchive: false,
+        },
+        2,
+      ),
+    ).toEqual({
+      promoteWorkspaceOnArchive: false,
+      showTimelineNotices: true,
+      extractorMode: "agent-inline",
+    });
+    expect(
+      personalMemorySettings.migrate?.(
+        {
+          extractorMode: "openai-compatible",
+          extractorBaseUrl: "http://127.0.0.1:11434/v1",
+        },
+        2,
+      ),
+    ).toEqual({
+      promoteWorkspaceOnArchive: true,
+      showTimelineNotices: true,
+      extractorMode: "agent-inline",
+    });
+    expect(
+      personalMemorySettings.migrate?.(
+        {
+          extractorMode: "agent-background",
+        },
+        3,
+      ),
+    ).toEqual({
+      promoteWorkspaceOnArchive: true,
+      showTimelineNotices: true,
+      extractorMode: "agent-background",
+    });
+
+    // 2. PaseoAgentMemoryExtractor skips trivial chitchat and uses same provider in hidden auto-archiving background agent
+    const createdCalls: Array<Record<string, unknown>> = [];
+    let archiveCalls = 0;
+    const mockPaseo = {
+      agents: {
+        async create(opts: Record<string, unknown>) {
+          createdCalls.push(opts);
+          return {
+            async waitForFinish() {
+              return {
+                status: "idle",
+                final: null,
+                error: null,
+                lastMessage: JSON.stringify({
+                  memories: [
+                    {
+                      title: "包管理器约定",
+                      category: "project",
+                      content: "本仓库统一使用 pnpm 安装依赖。",
+                      keywords: ["pnpm", "依赖"],
+                      confidence: 0.92,
+                      importance: 0.85,
+                      scopeType: "project",
+                    },
+                  ],
+                }),
+              };
+            },
+            async archive() {
+              archiveCalls += 1;
+              return { archivedAt: new Date().toISOString() };
+            },
+          };
+        },
+      },
+    };
+
+    const bgExtractor = new PaseoAgentMemoryExtractor();
+    // Trivial chitchat is skipped without spawning any agent
+    const trivial = await bgExtractor.extract({
+      prompt: "继续",
+      answer: "好的",
+      relatedMemories: [],
+      scopes: [{ type: "global" }],
+      extractionInstructions: [],
+      runtimeContext: {
+        paseo: mockPaseo as never,
+        sourceProvider: "claude",
+        sourceCwd: "/tmp/demo",
+      },
+    });
+    expect(trivial).toEqual([]);
+    expect(createdCalls.length).toBe(0);
+
+    // Substantive turn spawns hidden background organizer with the exact conversation provider and archives it
+    const extracted = await bgExtractor.extract({
+      prompt: "我们这个仓库以后统一用 pnpm 装依赖，别用 npm 了",
+      answer: "收到，后续命令都会使用 pnpm。",
+      relatedMemories: [],
+      scopes: [{ type: "global" }, { type: "project", id: "prj_demo" }],
+      extractionInstructions: [],
+      runtimeContext: {
+        paseo: mockPaseo as never,
+        sourceProvider: "claude",
+        sourceCwd: "/tmp/demo",
+      },
+    });
+    expect(extracted.length).toBe(1);
+    expect(extracted[0]?.title).toBe("包管理器约定");
+    expect(createdCalls.length).toBe(1);
+    expect(createdCalls[0]?.background).toBe(true);
+    expect(createdCalls[0]?.autoArchive).toBe(true);
+    expect((createdCalls[0]?.config as { provider: string }).provider).toBe("claude");
+    expect((createdCalls[0]?.labels as Record<string, string>)[MEMORY_EXTRACTOR_AGENT_LABEL]).toBe(
+      "true",
+    );
+    expect((createdCalls[0]?.metadata as Record<string, string>)["personal-memory.mode"]).toBe(
+      "off",
+    );
+    expect(archiveCalls).toBe(1);
+
+    // 3. `agent.open.before` skips internal extractor agents (zero recursion) and injects proactive stewardship for primary agents
+    const homeDir = createTempHome("pmem-agent-native-");
+    const svc = new MemoryService({ store: new MemoryStore({ homeDir }) });
+    const resolver = new WorkspaceProjectResolver();
+    const hooks = new Map<string, (ev: unknown, ctx: unknown) => Promise<unknown>>();
+    registerMemoryHooks({
+      server: {
+        addHook(name: string, fn: (ev: unknown, ctx: unknown) => Promise<unknown>) {
+          hooks.set(name, fn);
+          return () => {};
+        },
+      } as never,
+      service: svc,
+      projectResolver: resolver,
+      getSettings: () => PersonalMemorySettingsSchema.parse({}),
+    });
+
+    const extractorOpenRes = await hooks.get("agent.open.before")!(
+      {
+        request: {
+          agentId: "bg-extractor-1",
+          purpose: "interactive",
+          workspaceId: null,
+          background: true,
+          labels: { [MEMORY_EXTRACTOR_AGENT_LABEL]: "true" },
+          metadata: { "personal-memory.mode": "off" },
+          tools: [],
+        },
+      },
+      { paseo: {} },
+    );
+    expect(extractorOpenRes).toBeUndefined();
+
+    const mainOpenRes = (await hooks.get("agent.open.before")!(
+      {
+        request: {
+          agentId: "main-steward",
+          purpose: "interactive",
+          workspaceId: "ws-steward",
+          background: false,
+          labels: {},
+          metadata: {},
+          tools: [],
+        },
+      },
+      { paseo: {} },
+    )) as { appendSystemPrompt: string[] };
+    expect(mainOpenRes.appendSystemPrompt.join("\n")).toContain("Active memory stewardship");
   });
 });

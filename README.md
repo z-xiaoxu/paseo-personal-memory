@@ -9,8 +9,10 @@
 
 ## 核心特性
 
-- **主 Agent 与 Subagent 协同分工**：
-  - **主 Agent**：挂载 5 个原生记忆工具，支持对话轮后异步自动提取长期记忆。
+- **主 Agent 与 Subagent 协同分工（直接复用当前对话 Agent 能力）**：
+  - **主 Agent**：挂载 5 个原生记忆工具，支持两种原生整理模式：
+    - **当前对话 Agent 实时自整理（默认，零额外开销）**：主 Agent 在正常对话中自动识别长期偏好、项目规范与关键决策，同轮顺手调用 `memory_save` / `memory_feedback` 落盘，并附带“请记住”显式口令兜底。
+    - **后台同款 Agent 轮后异步整理（可选深度归纳）**：每轮有实质内容的对话结束后，用当前会话同一 Provider 拉起隐藏自动归档的 Paseo 后台 Agent 异步提炼与修订记忆。
   - **Subagent / 后台 Helper**：不触发自动提取（避免中间噪音污染长期记忆），仅挂载最小权限的 3 个工具（搜索、读取、显式写入），发现重要结论时通过 `memory_save` 主动写入共享作用域。
 - **四层隔离作用域**：支持 `global`（个人通用偏好）、`project`（绑定 Paseo 项目的仓库规范与架构决策）、`workspace`（当前任务的多 Agent 临时协作笔记）与 `assistant`（角色记忆），严格防止跨项目串扰。
 - **Workspace 归档自动沉淀**：归档工作区时，高价值协作结论（`decision` / 显式保存 / 点赞条目 / 高重要度）可自动晋升到所属 `project` 长期记忆，其余临时笔记自动过期。
@@ -18,7 +20,7 @@
   - 私有目录权限 `0700`、文件权限 `0600`；内置常见密钥与令牌拦截规则。
   - 支持一键开启 **AES-256-GCM 静态加密**（正文、总览与 `catalog.json` 目录整体加密，关闭明文索引文件）。
   - 写时复制（MVCC）轮转 + `.tx-journal.json` 崩溃恢复事务日志 + 跨进程文件锁；只读查询与 `read-only` / `off` 会话严格零写盘。
-  - 默认采用**纯离线启发式提取器**；若需接入本地大模型（如 Ollama / LM Studio / 本机网关），提取器严格限定本机回环地址（`127.0.0.0/8`、`localhost`、`[::1]`），不继承代理、拒绝 3xx 重定向。
+  - 无需额外部署 Ollama 或外接记忆云服务，数据全部落在 `~/.personal-memory/`。
 - **跨端原生 Paseo UI**：提供侧边栏 **Memory** 全局管理页、工作区 **Shared Memory** 面板、输入框记忆模式切换器、`/memory` 斜杠命令和插件设置页，兼容桌面端与移动端。
 
 ---
@@ -192,14 +194,13 @@ paseo plugin remove personal-memory
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | 记忆总开关（`enabled`） | `true` | 全局开启或暂停记忆读写 |
-| 主 Agent 自动提取（`autoExtract`） | `true` | 控制主 Agent 轮后是否自动提取记忆 |
+| 自动整理与沉淀记忆（`autoExtract`） | `true` | 允许主 Agent 在自然对话中自动沉淀长期记忆；关闭后仅响应手动保存 |
+| 记忆整理模式（`extractorMode`） | `agent-inline` | `agent-inline`（当前对话 Agent 实时自整理，零额外调用）或 `agent-background`（每轮结束后用当前同款 Agent Provider 拉起隐藏后台会话做深度归纳） |
 | AES-256-GCM 静态加密（`encryptAtRest`） | `false` | 开启后本机生成 `content.key`，自动加密所有正文、`summary.md` 与 `catalog.json`，并清除明文索引 |
 | 自动提取保留天数（`retentionDays`） | `90` | 自动提取条目的过期保留天数（显式保存的记忆不受自动过期影响） |
 | 自动整理过期记忆（`autoConsolidate`） | `true` | 每完成 10 次提取自动触发一次过期整理 |
-| 提取引擎（`extractorMode`） | `heuristic` | `heuristic`（纯离线启发式，零模型调用）或 `openai-compatible`（仅限本机回环端点） |
-| 本机网关地址（`extractorBaseUrl`） | 空 | 仅允许 `http(s)://127.x.x.x`、`localhost`、`[::1]`（例如 `http://127.0.0.1:11434/v1`），内置连通性与 JSON Schema 校验 |
 | 归档工作区自动晋升（`promoteWorkspaceOnArchive`） | `true` | 工作区归档时自动将高价值协作记忆晋升至所属项目 |
-| 显示时间线提取通知（`showTimelineNotices`） | `true` | 主 Agent 自动保存记忆后在时间线展示简洁卡片 |
+| 显示时间线提取通知（`showTimelineNotices`） | `true` | 后台自动保存新记忆后在时间线展示简洁卡片 |
 
 ### 环境变量
 

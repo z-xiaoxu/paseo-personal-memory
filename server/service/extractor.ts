@@ -1,11 +1,16 @@
 import http from "node:http";
 import https from "node:https";
+import type { PaseoApi } from "@getpaseo/client";
 import {
   ExtractedMemoryResponseSchema,
   type ExtractedMemoryItem,
   type MemoryDetail,
   type MemoryScope,
 } from "../../shared/memory-types";
+import {
+  MEMORY_EXTRACTOR_AGENT_LABEL,
+  MEMORY_MODE_METADATA_KEY,
+} from "../../shared/settings";
 import { describeMemoryScope, isExplicitMemoryRequest } from "../core/policy";
 import {
   parseLocalLoopbackEndpoint,
@@ -13,12 +18,19 @@ import {
   type ParsedLoopbackEndpoint,
 } from "../core/safety";
 
+export interface TurnExtractionRuntimeContext {
+  paseo?: PaseoApi;
+  sourceProvider?: string;
+  sourceCwd?: string;
+}
+
 export interface TurnExtractionInput {
   prompt: string;
   answer: string;
   relatedMemories: readonly MemoryDetail[];
   scopes: readonly MemoryScope[];
   extractionInstructions: readonly string[];
+  runtimeContext?: TurnExtractionRuntimeContext;
 }
 
 export interface MemoryExtractor {
@@ -357,6 +369,122 @@ export async function testOpenAICompatibleConnection(options: {
       message: error instanceof Error ? error.message : String(error),
       latencyMs: Date.now() - started,
     };
+  }
+}
+
+export class PaseoAgentMemoryExtractor implements MemoryExtractor {
+  private readonly fallback = new HeuristicMemoryExtractor();
+  private readonly timeoutMs: number;
+
+  constructor(options?: { timeoutMs?: number }) {
+    this.timeoutMs = options?.timeoutMs ?? 45_000;
+  }
+
+  async extract(input: TurnExtractionInput, signal?: AbortSignal): Promise<ExtractedMemoryItem[]> {
+    if (signal?.aborted) {
+      throw new Error("Extractor request aborted.");
+    }
+
+    const promptText = input.prompt.trim();
+    const answerText = input.answer.trim();
+    // Skip spawning a background agent on trivial chitchat turns (e.g. "ok", "继续", "谢谢")!
+    if (
+      promptText.length < 6 &&
+      answerText.length < 80 &&
+      !isExplicitMemoryRequest(promptText)
+    ) {
+      return [];
+    }
+
+    const paseo = input.runtimeContext?.paseo;
+    const sourceProvider = input.runtimeContext?.sourceProvider?.trim();
+    const sourceCwd = input.runtimeContext?.sourceCwd?.trim();
+    if (
+      typeof paseo?.agents?.create !== "function" ||
+      !sourceProvider ||
+      !sourceCwd
+    ) {
+      return this.fallback.extract(input);
+    }
+
+    const handle = await paseo.agents.create({
+      config: {
+        provider: sourceProvider,
+        systemPrompt: [
+          buildExtractionSystemPrompt(),
+          "6. CRITICAL: Do NOT call any tools, do NOT run shell commands, and do NOT read or modify files. Return ONLY the raw JSON object.",
+        ].join("\n"),
+      },
+      cwd: sourceCwd,
+      title: "Personal Memory Organizer",
+      prompt: buildExtractionUserPrompt(input),
+      background: true,
+      autoArchive: true,
+      labels: {
+        [MEMORY_EXTRACTOR_AGENT_LABEL]: "true",
+      },
+      metadata: {
+        [MEMORY_MODE_METADATA_KEY]: "off",
+      },
+    });
+
+    const onAbort = () => {
+      void handle.archive().catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      if (signal?.aborted) {
+        throw new Error("Extractor request aborted.");
+      }
+
+      const waitPromise = handle.waitForFinish(this.timeoutMs);
+      const result = signal
+        ? await Promise.race([
+            waitPromise,
+            new Promise<never>((_resolve, reject) => {
+              const handleAbort = () => reject(new Error("Extractor request aborted."));
+              if (signal.aborted) {
+                handleAbort();
+                return;
+              }
+              signal.addEventListener("abort", handleAbort, { once: true });
+            }),
+          ])
+        : await waitPromise;
+
+      if (signal?.aborted) {
+        throw new Error("Extractor request aborted.");
+      }
+      if (result.status !== "idle") {
+        throw new Error(
+          result.error || `Background memory organizer ended with status "${result.status}".`,
+        );
+      }
+
+      let rawText = result.lastMessage?.trim() ?? "";
+      if (!rawText && typeof handle.timeline?.refetch === "function") {
+        const page = await handle.timeline.refetch({
+          direction: "tail",
+          limit: 10,
+          wholeTurns: true,
+        });
+        const assistantTexts = page.entries
+          .map((e) => e.item)
+          .filter((item): item is { type: "assistant_message"; text: string } => item.type === "assistant_message")
+          .map((item) => item.text.trim())
+          .filter(Boolean);
+        rawText = assistantTexts.join("\n").trim();
+      }
+      if (!rawText) {
+        return [];
+      }
+      const parsed = ExtractedMemoryResponseSchema.parse(parseJsonFromModelText(rawText));
+      return parsed.memories;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      await handle.archive().catch(() => undefined);
+    }
   }
 }
 

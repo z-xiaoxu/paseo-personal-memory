@@ -6,14 +6,13 @@ import {
   PersonalMemorySettingsSchema,
   type PersonalMemoryPluginSettings,
 } from "./shared/settings";
-import { isLocalLoopbackUrl } from "./server/core/safety";
 import { MemoryStore } from "./server/core/store";
 import { registerMemoryHooks } from "./server/hooks";
 import { WorkspaceProjectResolver } from "./server/project-resolver";
 import { createChangeBroadcaster, registerMemoryRpcs } from "./server/rpc";
 import {
   HeuristicMemoryExtractor,
-  OpenAICompatibleExtractor,
+  PaseoAgentMemoryExtractor,
 } from "./server/service/extractor";
 import { MemoryService } from "./server/service/memory-service";
 
@@ -25,19 +24,8 @@ function applyExtractorFromPluginSettings(
   service: MemoryService,
   settings: PersonalMemoryPluginSettings,
 ): void {
-  if (
-    settings.extractorMode === "openai-compatible" &&
-    settings.extractorBaseUrl.trim() &&
-    settings.extractorModel.trim() &&
-    isLocalLoopbackUrl(settings.extractorBaseUrl)
-  ) {
-    service.setExtractor(
-      new OpenAICompatibleExtractor({
-        baseUrl: settings.extractorBaseUrl.trim(),
-        apiKey: settings.extractorApiKey.trim(),
-        model: settings.extractorModel.trim(),
-      }),
-    );
+  if (settings.extractorMode === "agent-background") {
+    service.setExtractor(new PaseoAgentMemoryExtractor());
   } else {
     service.setExtractor(new HeuristicMemoryExtractor());
   }

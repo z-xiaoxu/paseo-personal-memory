@@ -146,20 +146,6 @@ export const setComposerModeRpc = defineRpc({
   }),
 });
 
-export const testExtractorRpc = defineRpc({
-  name: "memory.test_extractor",
-  input: z.object({
-    baseUrl: z.string(),
-    apiKey: z.string().default(""),
-    model: z.string(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    message: z.string(),
-    latencyMs: z.number().int().nonnegative(),
-  }),
-});
-
 export const searchMemoriesRpc = defineRpc({
   name: "memory.search",
   input: z.object({

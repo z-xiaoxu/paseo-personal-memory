@@ -7,27 +7,23 @@ import {
 import {
   Loading,
   ScrollView,
-  SettingsAction,
   SettingsCard,
-  SettingsInput,
-  type SettingsInputHandle,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect } from "react";
 import { Text, View } from "react-native";
 import {
   getStateRpc,
   memoryChangesSubscription,
-  testExtractorRpc,
   updateStoreSettingsRpc,
 } from "../shared/contracts";
 import {
-  isValidClientLoopbackExtractorUrl,
   personalMemorySettings,
+  type MemoryOrganizerMode,
   type PersonalMemoryPluginSettings,
 } from "../shared/settings";
 
@@ -38,19 +34,6 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const getState = useRpc(getStateRpc);
   const updateStoreSettings = useRpc(updateStoreSettingsRpc);
-  const testExtractor = useRpc(testExtractorRpc);
-
-  const [extractorModeDraft, setExtractorModeDraft] = useState<
-    "heuristic" | "openai-compatible"
-  >("heuristic");
-  const [baseUrlDraft, setBaseUrlDraft] = useState("http://127.0.0.1:3425/v1");
-  const [modelDraft, setModelDraft] = useState("");
-  const [apiKeyDraft, setApiKeyDraft] = useState("");
-  const [draftDirty, setDraftDirty] = useState(false);
-
-  const baseUrlInputRef = useRef<SettingsInputHandle>(null);
-  const modelInputRef = useRef<SettingsInputHandle>(null);
-  const apiKeyInputRef = useRef<SettingsInputHandle>(null);
 
   const invalidateStoreState = () => {
     void queryClient.invalidateQueries({ queryKey: ["personal-memory"] });
@@ -71,34 +54,11 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     queryFn: () => getState({}),
   });
 
-  useEffect(() => {
-    if (pluginSettings.status === "ready" && !draftDirty) {
-      setExtractorModeDraft(pluginSettings.values.extractorMode);
-      setBaseUrlDraft(pluginSettings.values.extractorBaseUrl);
-      setModelDraft(pluginSettings.values.extractorModel);
-      setApiKeyDraft(pluginSettings.values.extractorApiKey);
-      baseUrlInputRef.current?.replaceText(pluginSettings.values.extractorBaseUrl);
-      modelInputRef.current?.replaceText(pluginSettings.values.extractorModel);
-      apiKeyInputRef.current?.replaceText(pluginSettings.values.extractorApiKey);
-    }
-  }, [pluginSettings, draftDirty]);
-
   const storeSettingsMutation = useMutation({
     mutationFn: updateStoreSettings,
     onSuccess: () => {
       invalidateStoreState();
       toast.show("存储配置已更新", { variant: "success" });
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
-    },
-  });
-
-  const testMutation = useMutation({
-    mutationFn: (input: { baseUrl: string; apiKey: string; model: string }) =>
-      testExtractor(input),
-    onSuccess: (res) => {
-      toast.show(res.message, { variant: res.ok ? "success" : "error" });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -136,44 +96,17 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const storeSettings = storeStateQuery.data.settings;
   const savingAny = pluginSettings.saving || storeSettingsMutation.isPending;
 
-  const savePluginPatch = async (patch: Partial<PersonalMemoryPluginSettings>) => {
+  const savePluginPatch = async (
+    patch: Partial<PersonalMemoryPluginSettings>,
+    successMessage?: string,
+  ) => {
     const ok = await pluginSettings.save({ ...pluginValues, ...patch }, pluginSettings.revision);
     if (!ok && pluginSettings.saveError) {
       toast.error(pluginSettings.saveError);
+      return;
     }
-  };
-
-  const handleSaveExtractorConfig = async () => {
-    const cleanUrl = baseUrlDraft.trim();
-    const cleanModel = modelDraft.trim();
-    const cleanKey = apiKeyDraft.trim();
-
-    if (extractorModeDraft === "openai-compatible") {
-      if (!isValidClientLoopbackExtractorUrl(cleanUrl)) {
-        toast.error(
-          "Base URL 必须是严格的本机环回地址（127.x.x.x / localhost / [::1]），且不能包含查询参数、片段或账号密码。",
-        );
-        return;
-      }
-      if (!cleanModel) {
-        toast.error("开启本机网关模式时必须填写非空 Model ID。");
-        return;
-      }
-    }
-
-    const ok = await pluginSettings.save(
-      {
-        ...pluginValues,
-        extractorMode: extractorModeDraft,
-        extractorBaseUrl: cleanUrl,
-        extractorModel: cleanModel,
-        extractorApiKey: cleanKey,
-      },
-      pluginSettings.revision,
-    );
-    if (ok) {
-      setDraftDirty(false);
-      toast.show("提取器配置已保存生效", { variant: "success" });
+    if (ok && successMessage) {
+      toast.show(successMessage, { variant: "success" });
     }
   };
 
@@ -195,8 +128,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             onValueChange={(enabled) => storeSettingsMutation.mutate({ enabled })}
           />
           <SettingsSwitch
-            label="主 Agent 轮后自动提取"
-            hint="仅对主 Agent 对话生效；Subagent 通过 memory_save 工具按需主动写入"
+            label="自动整理与沉淀记忆"
+            hint="允许主 Agent 在自然对话中自动提炼长期偏好、规范与决策；关闭后仅响应手动保存"
             value={storeSettings.autoExtract}
             disabled={savingAny}
             onValueChange={(autoExtract) => storeSettingsMutation.mutate({ autoExtract })}
@@ -211,12 +144,34 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             }
           />
           <SettingsSwitch
-            label="在对话时间线显示自动提取提示"
-            hint="主 Agent 轮后自动提取出新记忆时在时间线插入轻量提示（手动执行 /memory 命令在开启模式下记录时间线，只读/关闭模式下以弹窗提示展示）"
+            label="在对话时间线显示自动沉淀提示"
+            hint="后台自动沉淀出新记忆时在时间线插入轻量提示卡片"
             value={pluginValues.showTimelineNotices}
             disabled={savingAny}
             onValueChange={(showTimelineNotices) =>
               void savePluginPatch({ showTimelineNotices })
+            }
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="记忆整理方式（直接复用当前对话 Agent 能力）">
+        <SettingsCard>
+          <SettingsSelect<MemoryOrganizerMode>
+            label="整理模式"
+            hint={
+              pluginValues.extractorMode === "agent-background"
+                ? "主 Agent 对话中可随时保存，且每轮结束后再用当前同款 Agent Provider 拉起隐藏后台会话做异步归纳与修订（完成后自动归档，会多一次该 Provider 调用）"
+                : "直接由当前对话的主 Agent 实时判断是否需要调用 memory_save 整理记忆，零额外后台调用，同时保留“请记住”显式口令兜底"
+            }
+            value={pluginValues.extractorMode}
+            options={[
+              { label: "当前对话 Agent 实时自整理（推荐，零额外调用）", value: "agent-inline" },
+              { label: "后台同款 Agent 轮后异步整理（深度归纳）", value: "agent-background" },
+            ]}
+            disabled={savingAny}
+            onValueChange={(extractorMode) =>
+              void savePluginPatch({ extractorMode }, "记忆整理模式已更新")
             }
           />
         </SettingsCard>
@@ -249,92 +204,6 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           />
         </SettingsCard>
       </SettingsSection>
-
-      <SettingsSection title="提取引擎（严格本机环回）">
-        <SettingsCard>
-          <SettingsSelect
-            label="提取模式"
-            hint="默认本地启发式完全零请求；可选连接本机环回网关（直连 127.x.x.x / ::1，禁代理与重定向）"
-            value={extractorModeDraft}
-            options={[
-              { label: "本地启发式（纯离线零请求）", value: "heuristic" },
-              { label: "本机 OpenAI Compatible 网关（仅限环回）", value: "openai-compatible" },
-            ]}
-            disabled={savingAny}
-            onValueChange={(val) => {
-              setExtractorModeDraft(val);
-              setDraftDirty(true);
-            }}
-          />
-          {extractorModeDraft === "openai-compatible" ? (
-            <>
-              <SettingsInput
-                ref={baseUrlInputRef}
-                label="本机 Base URL"
-                hint="仅允许 http://127.0.0.1:... / localhost / [::1]，不含查询参数或片段"
-                initialValue={baseUrlDraft}
-                placeholder="http://127.0.0.1:3425/v1"
-                disabled={savingAny}
-                onChangeText={(text) => {
-                  setBaseUrlDraft(text);
-                  setDraftDirty(true);
-                }}
-              />
-              <SettingsInput
-                ref={modelInputRef}
-                label="Model ID（必填）"
-                hint="用于提取结构化记忆的本机网关模型标识"
-                initialValue={modelDraft}
-                placeholder="填写本机网关模型 ID"
-                disabled={savingAny}
-                onChangeText={(text) => {
-                  setModelDraft(text);
-                  setDraftDirty(true);
-                }}
-              />
-              <SettingsInput
-                ref={apiKeyInputRef}
-                label="API Key（可选）"
-                hint="本机免鉴权网关可留空"
-                initialValue={apiKeyDraft}
-                placeholder="留空或填写 Bearer Token"
-                secureTextEntry
-                disabled={savingAny}
-                onChangeText={(text) => {
-                  setApiKeyDraft(text);
-                  setDraftDirty(true);
-                }}
-              />
-              <SettingsAction
-                label="连通性测试"
-                hint="向本机环回端点发送最小测试请求以验证配置"
-                actionLabel={testMutation.isPending ? "测试中..." : "测试连通性"}
-                disabled={testMutation.isPending}
-                onPress={() =>
-                  testMutation.mutate({
-                    baseUrl: baseUrlDraft,
-                    apiKey: apiKeyDraft,
-                    model: modelDraft,
-                  })
-                }
-              />
-            </>
-          ) : null}
-          <SettingsAction
-            label="应用提取引擎配置"
-            hint={draftDirty ? "有未保存的提取引擎修改" : "提取引擎配置已同步"}
-            actionLabel={pluginSettings.saving ? "保存中..." : "保存配置"}
-            disabled={savingAny || !draftDirty}
-            onPress={() => void handleSaveExtractorConfig()}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      {pluginSettings.saveError ? (
-        <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-          保存失败: {pluginSettings.saveError}
-        </Text>
-      ) : null}
     </ScrollView>
   );
 }

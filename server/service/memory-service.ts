@@ -30,7 +30,11 @@ import type {
   MemorySyncSnapshot,
   MemoryUpdateInput,
 } from "../../shared/memory-types";
-import { HeuristicMemoryExtractor, type MemoryExtractor } from "./extractor";
+import {
+  HeuristicMemoryExtractor,
+  type MemoryExtractor,
+  type TurnExtractionRuntimeContext,
+} from "./extractor";
 
 const MAX_PENDING_EXTRACTIONS = 50;
 const CONSOLIDATE_EVERY_EXTRACTIONS = 10;
@@ -73,6 +77,7 @@ export interface CompletedTurnInput {
   timestamp?: string;
   signal?: AbortSignal;
   expectedArchiveEpoch?: number;
+  runtimeContext?: TurnExtractionRuntimeContext;
 }
 
 export interface TurnExtractionResult {
@@ -894,6 +899,7 @@ export class MemoryService {
       workspaceId: options?.workspaceId,
       isSubagent: options?.isSubagent,
       encryptedAtRest: state.settings.encryptAtRest,
+      proactiveStewardship: state.settings.autoExtract,
     });
   }
 
@@ -1007,6 +1013,7 @@ export class MemoryService {
         workspaceId: agent.workspaceId,
         isSubagent: agent.isSubagent,
         encryptedAtRest: settings.encryptAtRest,
+        proactiveStewardship: settings.autoExtract,
       }),
       context,
     };
@@ -1086,6 +1093,7 @@ export class MemoryService {
         workspaceId: agent.workspaceId,
         isSubagent: agent.isSubagent,
         encryptedAtRest: settings.encryptAtRest,
+        proactiveStewardship: settings.autoExtract,
       }),
       context,
     };
@@ -1471,6 +1479,7 @@ export class MemoryService {
           relatedMemories: related,
           scopes: initialContext.scopes,
           extractionInstructions: initialContext.extractionInstructions,
+          runtimeContext: input.runtimeContext,
         },
         input.signal,
       );

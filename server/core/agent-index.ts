@@ -103,6 +103,7 @@ export class MemoryAgentIndex {
       encryptedAtRest?: boolean;
       readOnly?: boolean;
       isSubagent?: boolean;
+      proactiveStewardship?: boolean;
     },
   ): string {
     return buildMemoryTotalSystemPrompt(
