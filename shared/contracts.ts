@@ -1,0 +1,184 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+import {
+  MemoryCategorySchema,
+  MemoryCreateDetailInputSchema,
+  MemoryDetailSchema,
+  MemoryEditDetailInputSchema,
+  MemoryFeedbackValueSchema,
+  MemoryModeSchema,
+  MemoryScopeSchema,
+  MemoryStateSchema,
+} from "./memory-types";
+
+export const MEMORY_TIMELINE_KIND = "memory-notice";
+export const MEMORY_TIMELINE_VERSION = 1;
+
+export const MemoryTimelineNoticeSchema = z.object({
+  action: z.enum(["extracted", "saved", "mode", "forgot", "promoted"]),
+  summary: z.string(),
+  titles: z.array(z.string()).default([]),
+});
+export type MemoryTimelineNotice = z.infer<typeof MemoryTimelineNoticeSchema>;
+
+export const getStateRpc = defineRpc({
+  name: "memory.get_state",
+  input: z.object({}),
+  output: MemoryStateSchema,
+});
+
+export const updateStoreSettingsRpc = defineRpc({
+  name: "memory.update_store_settings",
+  input: z.object({
+    enabled: z.boolean().optional(),
+    autoExtract: z.boolean().optional(),
+    encryptAtRest: z.boolean().optional(),
+    retentionDays: z.number().int().min(0).max(3650).optional(),
+  }),
+  output: MemoryStateSchema,
+});
+
+export const getWorkspaceMemoriesRpc = defineRpc({
+  name: "memory.get_workspace_memories",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+  }),
+  output: z.object({
+    projectId: z.string().nullable(),
+    workspaceId: z.string(),
+    workspaceMemories: z.array(MemoryDetailSchema),
+    projectMemories: z.array(MemoryDetailSchema),
+    globalCount: z.number().int().nonnegative(),
+    encryptAtRest: z.boolean(),
+  }),
+});
+
+export const createMemoryRpc = defineRpc({
+  name: "memory.create",
+  input: MemoryCreateDetailInputSchema,
+  output: z.object({
+    created: MemoryDetailSchema,
+    state: MemoryStateSchema,
+  }),
+});
+
+export const editMemoryRpc = defineRpc({
+  name: "memory.edit",
+  input: MemoryEditDetailInputSchema,
+  output: MemoryStateSchema,
+});
+
+export const deleteMemoriesRpc = defineRpc({
+  name: "memory.delete",
+  input: z.object({
+    ids: z.array(z.string().trim().min(1)).min(1),
+  }),
+  output: MemoryStateSchema,
+});
+
+export const feedbackMemoryRpc = defineRpc({
+  name: "memory.feedback",
+  input: z.object({
+    id: z.string().trim().min(1),
+    value: MemoryFeedbackValueSchema,
+  }),
+  output: MemoryStateSchema,
+});
+
+export const promoteMemoryRpc = defineRpc({
+  name: "memory.promote",
+  input: z.object({
+    id: z.string().trim().min(1),
+    targetScope: MemoryScopeSchema,
+  }),
+  output: z.object({
+    promoted: MemoryDetailSchema.nullable(),
+    state: MemoryStateSchema,
+  }),
+});
+
+export const updateSummaryRpc = defineRpc({
+  name: "memory.update_summary",
+  input: z.object({
+    summary: z.string(),
+  }),
+  output: MemoryStateSchema,
+});
+
+export const consolidateMemoriesRpc = defineRpc({
+  name: "memory.consolidate",
+  input: z.object({}),
+  output: z.object({
+    expiredCount: z.number().int().nonnegative(),
+    state: MemoryStateSchema,
+  }),
+});
+
+export const runSlashCommandRpc = defineRpc({
+  name: "memory.run_slash_command",
+  input: z.object({
+    agentId: z.string().trim().min(1),
+    args: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    message: z.string(),
+    mode: MemoryModeSchema.optional(),
+    appendedTimeline: z.boolean().optional(),
+  }),
+});
+
+export const setComposerModeRpc = defineRpc({
+  name: "memory.set_composer_mode",
+  input: z
+    .object({
+      agentId: z.string().trim().min(1).optional(),
+      lookupNonce: z.string().trim().min(1).optional(),
+      mode: MemoryModeSchema,
+    })
+    .refine((val) => Boolean(val.agentId || val.lookupNonce), {
+      message: "Provide either agentId or lookupNonce.",
+    }),
+  output: z.object({
+    ok: z.boolean(),
+    agentId: z.string(),
+    mode: MemoryModeSchema,
+  }),
+});
+
+export const testExtractorRpc = defineRpc({
+  name: "memory.test_extractor",
+  input: z.object({
+    baseUrl: z.string(),
+    apiKey: z.string().default(""),
+    model: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    message: z.string(),
+    latencyMs: z.number().int().nonnegative(),
+  }),
+});
+
+export const searchMemoriesRpc = defineRpc({
+  name: "memory.search",
+  input: z.object({
+    query: z.string(),
+    scopeType: z.enum(["all", "global", "project", "workspace", "assistant"]).default("all"),
+    category: z.union([z.literal("all"), MemoryCategorySchema]).default("all"),
+    includeInactive: z.boolean().default(false),
+  }),
+  output: z.object({
+    items: z.array(MemoryDetailSchema),
+  }),
+});
+
+export const memoryChangesSubscription = defineSubscription({
+  name: "memory.changes",
+  input: z.object({}),
+  event: z.object({
+    revision: z.number().int().nonnegative(),
+    updatedAt: z.string(),
+    activeCount: z.number().int().nonnegative(),
+  }),
+});

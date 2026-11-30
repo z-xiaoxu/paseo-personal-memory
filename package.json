@@ -1,0 +1,61 @@
+{
+  "name": "paseo-personal-memory",
+  "version": "0.2.0",
+  "description": "Local-only shared hierarchical memory plugin for Paseo multi-agent collaboration.",
+  "type": "module",
+  "license": "MIT",
+  "author": "z-xiaoxu (https://github.com/z-xiaoxu)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/z-xiaoxu/paseo-personal-memory.git"
+  },
+  "homepage": "https://github.com/z-xiaoxu/paseo-personal-memory#readme",
+  "bugs": {
+    "url": "https://github.com/z-xiaoxu/paseo-personal-memory/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "memory",
+    "multi-agent",
+    "local-first"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.zh-CN.md",
+    "README.md",
+    "LICENSE",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "pack:check": "npm pack --dry-run",
+    "verify": "npm run typecheck && npm test && npm run pack:check"
+  },
+  "dependencies": {
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.17.6",
+    "@getpaseo/protocol": "0.17.6",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.10.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.0.5"
+  }
+}

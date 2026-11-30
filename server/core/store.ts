@@ -1,0 +1,2713 @@
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import {
+  MemoryCatalogDetailSchema,
+  MemoryConversationPolicySchema,
+  MemoryCreateDetailInputSchema,
+  MemoryEditDetailInputSchema,
+  MemoryScopePolicySchema,
+  MemorySettingsSchema,
+  MemorySourceRefSchema,
+  MemorySyncSnapshotSchema,
+  MemoryUsageSchema,
+  type MemoryCatalogDetail,
+  type MemoryCategory,
+  type MemoryDetail,
+  type MemoryFeedbackValue,
+  type MemoryOrigin,
+  type MemoryScope,
+  type MemorySourceRef,
+  type MemoryState,
+  type MemoryStatus,
+  type MemorySyncDetail,
+  type MemorySyncSnapshot,
+  type MemoryUpdateInput,
+} from "../../shared/memory-types";
+import { MemoryContentCipher } from "./crypto";
+import {
+  DEFAULT_MEMORY_SETTINGS,
+  effectiveMemoryStatus,
+  isMemoryScopeVisible,
+  memoryScopeKey,
+  normalizeMemoryScope,
+  normalizeMemorySettings,
+} from "./model";
+import {
+  ensurePrivateRootDir,
+  ensurePrivateSubdir,
+  listPrivateSubdirFilesSync,
+  memoryIdToFileStem,
+  readPrivateFileUtf8Sync,
+  removePrivateFileSync,
+  resolvePrivateRootDirReadOnly,
+  sanitizeFileSegment,
+  withStoreLockAsync,
+  withStoreLockSync,
+  writePrivateFileAtomicSync,
+} from "./private-files";
+import { upsertConversationPolicies, upsertScopePolicies } from "./policy";
+import {
+  incomingMemoryVersionWins,
+  memorySyncOriginKey,
+  mergeMemorySyncPolicies,
+  mergeMemorySyncScopePolicies,
+  mergeMemorySyncSummaries,
+  SUMMARY_INDEX_MARKER,
+  summaryUserContent,
+} from "./sync";
+import { relativeMemoryDocumentPath, summarizeMemoryContent } from "./total-document";
+
+const STORE_VERSION = 4;
+const MAX_RECENT_USAGES = 200;
+const MAX_RECENT_FINGERPRINTS = 50;
+const MAX_ACTIVE_TURN_EPOCHS = 256;
+
+const EncryptedCatalogEnvelopeSchema = z.object({
+  version: z.literal(STORE_VERSION),
+  hostId: z.string().trim().min(1),
+  encryptedCatalog: z.literal(true),
+  payload: z.string().min(1),
+});
+
+export const ActiveTurnStartSchema = z.object({
+  epoch: z.number().int().nonnegative(),
+  workspaceId: z.string().nullable(),
+});
+export type ActiveTurnStartRecord = z.infer<typeof ActiveTurnStartSchema>;
+
+const CatalogSchema = z
+  .object({
+    version: z.literal(STORE_VERSION),
+    hostId: z.string().trim().min(1),
+    revisionId: z.string().optional(),
+    lastCommittedTxId: z.string().optional(),
+    committedSummary: z.string().optional(),
+    summaryDigest: z.string().nullable().optional(),
+    settings: MemorySettingsSchema,
+    details: z.array(MemoryCatalogDetailSchema),
+    policies: z.array(MemoryConversationPolicySchema).default([]),
+    scopePolicies: z.array(MemoryScopePolicySchema).default([]),
+    recentUsages: z.array(MemoryUsageSchema).default([]),
+    recentTurnFingerprints: z.array(z.string()).default([]),
+    archivedWorkspaces: z.array(z.string()).default([]),
+    workspaceArchiveEpochs: z.record(z.string(), z.number().int().nonnegative()).default({}),
+    activeTurnEpochs: z
+      .record(z.string(), z.union([z.number().int().nonnegative(), ActiveTurnStartSchema]))
+      .default({}),
+    lastExtractedAt: z.string().nullable().default(null),
+    lastExtractionError: z.string().nullable().default(null),
+    lastConsolidatedAt: z.string().nullable().default(null),
+  })
+  .superRefine((cat, ctx) => {
+    const seenIds = new Set<string>();
+    const seenStemsLower = new Set<string>();
+    for (let i = 0; i < cat.details.length; i += 1) {
+      const id = cat.details[i]!.id;
+      if (seenIds.has(id)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Duplicate memory ID "${id}" in catalog.`,
+          path: ["details", i, "id"],
+        });
+      }
+      seenIds.add(id);
+
+      const entry = cat.details[i]!;
+      const fileLower = (
+        entry.contentFile ?? `${memoryIdToFileStem(entry.id)}.md`
+      ).toLowerCase();
+      if (seenStemsLower.has(fileLower)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Case-insensitive file stem collision for memory ID "${id}".`,
+          path: ["details", i, "id"],
+        });
+      }
+      seenStemsLower.add(fileLower);
+    }
+  });
+type MemoryCatalog = z.infer<typeof CatalogSchema>;
+
+export const MemoryExportSchema = z.object({
+  version: z.literal(2),
+  exportedAt: z.string(),
+  hostId: z.string().trim().min(1),
+  summary: z.string(),
+  details: z.array(
+    MemoryCatalogDetailSchema.extend({
+      content: z.string(),
+    }),
+  ),
+  policies: z.array(MemoryConversationPolicySchema).default([]),
+  scopePolicies: z.array(MemoryScopePolicySchema).default([]),
+});
+export type MemoryExportPayload = z.infer<typeof MemoryExportSchema>;
+
+export interface ExtractedMemoryInput {
+  id?: string;
+  title: string;
+  category: MemoryCategory;
+  content: string;
+  keywords: string[];
+  confidence: number;
+  importance?: number;
+  scope?: MemoryScope;
+  origin?: MemoryOrigin;
+  validUntil?: string | null;
+  sensitive?: boolean;
+  sourceAgentId: string;
+  sourceRef?: MemorySourceRef;
+}
+
+export interface UpsertExtractedMemoryOutcome {
+  detail: MemoryDetail | null;
+  changed: boolean;
+}
+
+export interface MemoryStoreOptions {
+  homeDir: string;
+  hostId?: string;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function generateUniqueMemoryId(): string {
+  return `mem-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+function uniqueStrings(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+function uniqueSourceRefs(refs: readonly MemorySourceRef[]): MemorySourceRef[] {
+  const seen = new Set<string>();
+  const result: MemorySourceRef[] = [];
+  for (const ref of refs) {
+    const key = `${ref.agentId}|${ref.turnId ?? ""}|${ref.messageId ?? ""}|${ref.timestamp}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(ref);
+  }
+  return result;
+}
+
+function normalizeTopic(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/gu, " ");
+}
+
+function normalizeContent(value: string): string {
+  return value.replace(/\r\n/g, "\n").trim();
+}
+
+function sanitizeUserSummaryBody(raw: string): string {
+  return raw.split(SUMMARY_INDEX_MARKER).join("").trim();
+}
+
+function createDefaultCatalog(hostId: string): MemoryCatalog {
+  return {
+    version: STORE_VERSION,
+    hostId,
+    settings: { ...DEFAULT_MEMORY_SETTINGS },
+    details: [],
+    policies: [],
+    scopePolicies: [],
+    recentUsages: [],
+    recentTurnFingerprints: [],
+    archivedWorkspaces: [],
+    workspaceArchiveEpochs: {},
+    activeTurnEpochs: {},
+    lastExtractedAt: null,
+    lastExtractionError: null,
+    lastConsolidatedAt: null,
+  };
+}
+
+function sleepBriefSync(ms: number): void {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, ms);
+}
+
+function feedbackToStatus(current: MemoryStatus, feedback: MemoryFeedbackValue): MemoryStatus {
+  if (feedback === "outdated") return "expired";
+  if (feedback === "incorrect") return "disputed";
+  return current;
+}
+
+function countStatuses(details: readonly MemoryDetail[]) {
+  const counts: Record<MemoryStatus, number> = {
+    active: 0,
+    superseded: 0,
+    expired: 0,
+    disputed: 0,
+  };
+  for (const detail of details) {
+    counts[effectiveMemoryStatus(detail)] += 1;
+  }
+  return counts;
+}
+
+const StoreTxJournalSchema = z.object({
+  txId: z.string().trim().min(1),
+  preCommitCatalogDigest: z.string().nullable(),
+  backups: z.array(
+    z.object({
+      originalPath: z.string().min(1),
+      backupPath: z.string().min(1),
+      bakEncrypted: z.boolean().optional(),
+    }),
+  ),
+  createdPaths: z.array(z.string()),
+  postCommitDeletePaths: z.array(z.string()),
+  postCommitDetailWrites: z
+    .array(
+      z.object({
+        targetPath: z.string().min(1),
+        payload: z.string(),
+        payloadEncrypted: z.boolean(),
+      }),
+    )
+    .default([]),
+  postCommitSummaryPayload: z
+    .object({
+      payload: z.string(),
+      payloadEncrypted: z.boolean(),
+      targetEncrypted: z.boolean().optional(),
+      preSummaryDiskDigest: z.string().nullable().optional(),
+      preserveExternalHandEdit: z.boolean().optional(),
+    })
+    .optional(),
+});
+type StoreTxJournal = z.infer<typeof StoreTxJournalSchema>;
+
+interface PendingSummaryStage {
+  userBody: string;
+  finalDiskString: string;
+  digest: string;
+  targetEncrypted: boolean;
+  preSummaryDiskDigest: string | null;
+  preserveExternalHandEdit: boolean;
+}
+
+function sha256FileOrNull(filePath: string): string | null {
+  if (!existsSync(filePath)) return null;
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+export class MemoryStore {
+  public readonly rootPath: string;
+  public readonly summaryPath: string;
+  private readonly detailsDir: string;
+  private readonly catalogPath: string;
+  private readonly journalPath: string;
+  private readonly txStagingDir: string;
+  private readonly cipher: MemoryContentCipher;
+  private readonly defaultHostId: string;
+  private loaded = false;
+  private lastStatSignature = "";
+  private pendingExtractions = 0;
+  private catalog: MemoryCatalog;
+  private activeTx: StoreTxJournal | null = null;
+  private activeTxEncryptBackups = false;
+  private activeTxForceEncryptJournal = false;
+  private activeTxCatalogCommitted = false;
+  private pendingSummaryInTx: PendingSummaryStage | null = null;
+  private readonly pendingDetailWritesInTx = new Map<string, { path: string; content: string }>();
+  private txObservedSummaryDiskDigest: string | null = null;
+  private transientReadMiss = false;
+  private asyncLockQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(options: MemoryStoreOptions) {
+    // Pure read-only path resolution: never mkdir or chmod in constructor or read methods!
+    this.rootPath = resolvePrivateRootDirReadOnly(options.homeDir);
+    this.summaryPath = path.join(this.rootPath, "summary.md");
+    this.detailsDir = path.join(this.rootPath, "details");
+    this.catalogPath = path.join(this.rootPath, "catalog.json");
+    this.journalPath = path.join(this.rootPath, ".tx-journal.json");
+    this.txStagingDir = path.join(this.rootPath, ".tx-staging");
+    this.cipher = new MemoryContentCipher(this.rootPath);
+    this.defaultHostId =
+      options.hostId?.trim() ||
+      `${sanitizeFileSegment(os.hostname(), "host", 32)}-${randomUUID().slice(0, 6)}`;
+    this.catalog = createDefaultCatalog(this.defaultHostId);
+  }
+
+  runWithLock<T>(fn: () => T): T {
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      return fn();
+    });
+  }
+
+  runWithLockAsync<T>(
+    fn: () => Promise<T> | T,
+    options?: {
+      signal?: AbortSignal;
+      skipInitialReload?: boolean;
+      preAcquireCheck?: () => Promise<void> | void;
+    },
+  ): Promise<T> {
+    if (options?.signal?.aborted) {
+      return Promise.reject(new Error("Operation aborted."));
+    }
+    const runOnce = () => {
+      if (options?.signal?.aborted) {
+        return Promise.reject(new Error("Operation aborted."));
+      }
+      return withStoreLockAsync(
+        this.rootPath,
+        async () => {
+          if (options?.signal?.aborted) {
+            throw new Error("Operation aborted.");
+          }
+          if (!options?.skipInitialReload) {
+            this.reloadFromDiskForWrite();
+          }
+          return await fn();
+        },
+        { signal: options?.signal, preAcquireCheck: options?.preAcquireCheck },
+      );
+    };
+    const next = this.asyncLockQueue.then(runOnce, runOnce);
+    this.asyncLockQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  reloadForWriteUnderActiveLock(): void {
+    this.reloadFromDiskForWrite();
+  }
+
+  /**
+   * Lock-free MVCC snapshot reader: retries automatically (with zero disk writes) if a concurrent
+   * writer rotates/unlinks a detail file or atomically replaces `catalog.json` while reading!
+   */
+  private readConsistentSnapshot<T>(fn: () => T): T {
+    if (this.activeTx) {
+      return fn();
+    }
+    let lastResult!: T;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      this.ensureFreshReadOnly();
+      const sigBefore = this.lastStatSignature;
+      this.transientReadMiss = false;
+      lastResult = fn();
+      const sigAfter = this.computeStatSignature();
+      if (sigAfter !== sigBefore) {
+        this.lastStatSignature = "";
+        continue;
+      }
+      if (this.transientReadMiss && attempt < 3) {
+        sleepBriefSync(5);
+        if (this.computeStatSignature() !== sigBefore || existsSync(this.journalPath)) {
+          this.lastStatSignature = "";
+          continue;
+        }
+        break;
+      }
+      return lastResult;
+    }
+    this.lastStatSignature = "";
+    return lastResult;
+  }
+
+  getWorkspaceArchiveState(): {
+    archivedWorkspaces: ReadonlySet<string>;
+    workspaceArchiveEpochs: Readonly<Record<string, number>>;
+  } {
+    this.ensureFreshReadOnly();
+    return {
+      archivedWorkspaces: new Set(this.catalog.archivedWorkspaces),
+      workspaceArchiveEpochs: { ...this.catalog.workspaceArchiveEpochs },
+    };
+  }
+
+  recordWorkspaceArchived(
+    workspaceId: string,
+    minEpoch?: number,
+    options?: { markArchived?: boolean; shouldMarkArchived?: () => boolean },
+  ): number {
+    const cleanWs = workspaceId.trim();
+    if (!cleanWs) return 0;
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      return this.runAtomicStoreTransaction(() => {
+        const currentEpoch = this.catalog.workspaceArchiveEpochs[cleanWs] ?? 0;
+        const nextEpoch =
+          minEpoch !== undefined
+            ? Math.max(currentEpoch, minEpoch)
+            : currentEpoch + 1;
+        this.catalog.workspaceArchiveEpochs[cleanWs] = nextEpoch;
+        const wantArchived = options?.shouldMarkArchived
+          ? options.shouldMarkArchived()
+          : options?.markArchived !== false;
+        if (wantArchived) {
+          if (!this.catalog.archivedWorkspaces.includes(cleanWs)) {
+            this.catalog.archivedWorkspaces.push(cleanWs);
+          }
+        } else if (options?.shouldMarkArchived !== undefined) {
+          this.catalog.archivedWorkspaces = this.catalog.archivedWorkspaces.filter(
+            (id) => id !== cleanWs,
+          );
+        }
+        this.saveCatalog();
+        return nextEpoch;
+      });
+    });
+  }
+
+  recordWorkspaceArchivedAsync(
+    workspaceId: string,
+    minEpoch?: number,
+    options?: {
+      markArchived?: boolean;
+      shouldMarkArchived?: () => boolean;
+      signal?: AbortSignal;
+      bumpIfAlreadyReached?: boolean;
+    },
+  ): Promise<number> {
+    const cleanWs = workspaceId.trim();
+    if (!cleanWs) return Promise.resolve(0);
+    return this.runWithLockAsync(
+      () =>
+        this.runAtomicStoreTransaction(() => {
+          const currentEpoch = this.catalog.workspaceArchiveEpochs[cleanWs] ?? 0;
+          const nextEpoch = options?.bumpIfAlreadyReached
+            ? Math.max(currentEpoch + 1, minEpoch ?? 0)
+            : minEpoch !== undefined
+              ? Math.max(currentEpoch, minEpoch)
+              : currentEpoch + 1;
+          this.catalog.workspaceArchiveEpochs[cleanWs] = nextEpoch;
+          const wantArchived = options?.shouldMarkArchived
+            ? options.shouldMarkArchived()
+            : options?.markArchived !== false;
+          if (wantArchived) {
+            if (!this.catalog.archivedWorkspaces.includes(cleanWs)) {
+              this.catalog.archivedWorkspaces.push(cleanWs);
+            }
+          } else if (options?.shouldMarkArchived !== undefined) {
+            this.catalog.archivedWorkspaces = this.catalog.archivedWorkspaces.filter(
+              (id) => id !== cleanWs,
+            );
+          }
+          this.saveCatalog();
+          return nextEpoch;
+        }),
+      { signal: options?.signal },
+    );
+  }
+
+  recordWorkspaceActiveIfArchived(workspaceId: string): void {
+    const cleanWs = workspaceId.trim();
+    if (!cleanWs) return;
+    this.ensureFreshReadOnly();
+    if (!this.catalog.archivedWorkspaces.includes(cleanWs)) {
+      return;
+    }
+    withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      if (!this.catalog.archivedWorkspaces.includes(cleanWs)) return;
+      this.runAtomicStoreTransaction(() => {
+        this.catalog.archivedWorkspaces = this.catalog.archivedWorkspaces.filter(
+          (id) => id !== cleanWs,
+        );
+        this.saveCatalog();
+      });
+    });
+  }
+
+  async recordWorkspaceActiveIfArchivedAsync(workspaceId: string): Promise<void> {
+    const cleanWs = workspaceId.trim();
+    if (!cleanWs) return;
+    this.ensureFreshReadOnly();
+    if (!this.catalog.archivedWorkspaces.includes(cleanWs)) {
+      return;
+    }
+    await this.runWithLockAsync(() => {
+      if (!this.catalog.archivedWorkspaces.includes(cleanWs)) return;
+      this.runAtomicStoreTransaction(() => {
+        this.catalog.archivedWorkspaces = this.catalog.archivedWorkspaces.filter(
+          (id) => id !== cleanWs,
+        );
+        this.saveCatalog();
+      });
+    });
+  }
+
+  getActiveTurnRecord(turnKey: string): ActiveTurnStartRecord | undefined {
+    this.ensureFreshReadOnly();
+    const raw = this.catalog.activeTurnEpochs[turnKey];
+    if (raw === undefined) return undefined;
+    if (typeof raw === "number") {
+      return { epoch: raw, workspaceId: null };
+    }
+    return raw;
+  }
+
+  getActiveTurnEpoch(turnKey: string): number | undefined {
+    return this.getActiveTurnRecord(turnKey)?.epoch;
+  }
+
+  private applyActiveTurnEpochUnlocked(
+    turnKey: string,
+    recordOrEpoch: number | ActiveTurnStartRecord,
+  ): void {
+    const normalized: ActiveTurnStartRecord =
+      typeof recordOrEpoch === "number"
+        ? { epoch: Math.max(0, Math.trunc(recordOrEpoch)), workspaceId: null }
+        : {
+            epoch: Math.max(0, Math.trunc(recordOrEpoch.epoch)),
+            workspaceId: recordOrEpoch.workspaceId,
+          };
+    this.runAtomicStoreTransaction(() => {
+      const entries = Object.entries(this.catalog.activeTurnEpochs).filter(
+        ([k]) => k !== turnKey,
+      );
+      entries.push([turnKey, normalized]);
+      const trimmed =
+        entries.length > MAX_ACTIVE_TURN_EPOCHS
+          ? entries.slice(entries.length - MAX_ACTIVE_TURN_EPOCHS)
+          : entries;
+      this.catalog.activeTurnEpochs = Object.fromEntries(trimmed);
+      this.saveCatalog();
+    });
+  }
+
+  recordActiveTurnEpoch(
+    turnKey: string,
+    recordOrEpoch: number | ActiveTurnStartRecord,
+  ): void {
+    if (!turnKey.trim()) return;
+    withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      this.applyActiveTurnEpochUnlocked(turnKey, recordOrEpoch);
+    });
+  }
+
+  async recordActiveTurnEpochAsync(
+    turnKey: string,
+    recordOrEpoch: number | ActiveTurnStartRecord,
+    options?: { signal?: AbortSignal },
+  ): Promise<void> {
+    if (!turnKey.trim()) return;
+    await this.runWithLockAsync(
+      () => {
+        this.applyActiveTurnEpochUnlocked(turnKey, recordOrEpoch);
+      },
+      { signal: options?.signal },
+    );
+  }
+
+  consumeActiveTurnEpoch(turnKey: string): void {
+    if (!turnKey.trim()) return;
+    this.ensureFreshReadOnly();
+    if (!(turnKey in this.catalog.activeTurnEpochs)) return;
+    withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      if (!(turnKey in this.catalog.activeTurnEpochs)) return;
+      this.runAtomicStoreTransaction(() => {
+        delete this.catalog.activeTurnEpochs[turnKey];
+        this.saveCatalog();
+      });
+    });
+  }
+
+  async consumeActiveTurnEpochAsync(turnKey: string): Promise<void> {
+    if (!turnKey.trim()) return;
+    this.ensureFreshReadOnly();
+    if (!(turnKey in this.catalog.activeTurnEpochs)) return;
+    await this.runWithLockAsync(() => {
+      if (!(turnKey in this.catalog.activeTurnEpochs)) return;
+      this.runAtomicStoreTransaction(() => {
+        delete this.catalog.activeTurnEpochs[turnKey];
+        this.saveCatalog();
+      });
+    });
+  }
+
+  /**
+   * Startup crash healer for interrupted transactions or stray `.tmp` plaintext remnants in an encrypted store.
+   * Performs ZERO disk writes on clean or uninitialized stores!
+   */
+  healInterruptedEncryptedStoreOnStartup(): void {
+    if (!existsSync(this.rootPath)) return;
+    const hasJournal = existsSync(this.journalPath);
+    const hasStrayTmp = this.hasStrayStoreTempFiles();
+    if (!hasJournal && !(this.hasEncryptedDataOnDisk() && hasStrayTmp)) {
+      return;
+    }
+    withStoreLockSync(this.rootPath, () => {
+      this.recoverInterruptedTransaction();
+      this.ensureFreshReadOnly();
+      if (this.hasEncryptedDataOnDisk()) {
+        this.purgePlaintextArtifactsForEncryption();
+        const activeLower = new Set<string>();
+        for (const d of this.catalog.details) {
+          activeLower.add(this.entryPrimaryPath(d).toLowerCase());
+          const readable = this.resolveReadableDetailPath(d.id);
+          if (readable) {
+            activeLower.add(readable.toLowerCase());
+          }
+        }
+        for (const filePath of listPrivateSubdirFilesSync(this.rootPath, this.detailsDir)) {
+          if (!activeLower.has(filePath.toLowerCase())) {
+            removePrivateFileSync(this.rootPath, filePath);
+          }
+        }
+      }
+    });
+  }
+
+  get hostId(): string {
+    this.ensureFreshReadOnly();
+    return this.catalog.hostId;
+  }
+
+  hasEncryptedDataOnDisk(): boolean {
+    return this.readConsistentSnapshot(() => {
+      if (this.catalog.settings.encryptAtRest) return true;
+      if (this.catalog.details.some((d) => d.encrypted)) return true;
+      if (existsSync(this.summaryPath)) {
+        try {
+          const raw = readPrivateFileUtf8Sync(this.rootPath, this.summaryPath);
+          if (this.cipher.isEncrypted(raw)) return true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            this.transientReadMiss = true;
+            return false;
+          }
+          throw err;
+        }
+      }
+      return false;
+    });
+  }
+
+  detailPath(id: string): string {
+    const entry = this.catalog.details.find((d) => d.id === id);
+    if (entry?.contentFile) {
+      return path.join(this.detailsDir, path.basename(entry.contentFile));
+    }
+    return this.defaultDetailPath(id);
+  }
+
+  private defaultDetailPath(id: string): string {
+    return path.join(this.detailsDir, `${memoryIdToFileStem(id)}.md`);
+  }
+
+  private legacyDetailPath(id: string): string {
+    return path.join(this.detailsDir, `${sanitizeFileSegment(id, "item", 64)}.md`);
+  }
+
+  setPendingExtractions(count: number): void {
+    this.pendingExtractions = Math.max(0, count);
+  }
+
+  recordExtractionError(message: string | null): void {
+    withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      this.catalog.lastExtractionError = message;
+      this.saveCatalog();
+    });
+  }
+
+  async recordExtractionErrorAsync(message: string | null): Promise<void> {
+    await this.runWithLockAsync(() => {
+      this.catalog.lastExtractionError = message;
+      this.saveCatalog();
+    });
+  }
+
+  hasProcessedTurnFingerprint(fingerprint: string): boolean {
+    this.ensureFreshReadOnly();
+    return this.catalog.recentTurnFingerprints.includes(fingerprint);
+  }
+
+  markTurnFingerprintProcessed(fingerprint: string): void {
+    withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      if (this.catalog.recentTurnFingerprints.includes(fingerprint)) return;
+      this.catalog.recentTurnFingerprints.unshift(fingerprint);
+      if (this.catalog.recentTurnFingerprints.length > MAX_RECENT_FINGERPRINTS) {
+        this.catalog.recentTurnFingerprints = this.catalog.recentTurnFingerprints.slice(
+          0,
+          MAX_RECENT_FINGERPRINTS,
+        );
+      }
+      this.saveCatalog();
+    });
+  }
+
+  recordUsage(agentId: string, memoryIds: readonly string[]): void {
+    const ids = uniqueStrings(memoryIds);
+    if (ids.length === 0) return;
+    withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      this.recordUsageUnlocked(agentId, ids);
+      this.saveCatalog();
+    });
+  }
+
+  private recordUsageUnlocked(agentId: string, ids: readonly string[]): void {
+    const ts = nowIso();
+    for (const id of ids) {
+      const entry = this.catalog.details.find((item) => item.id === id);
+      if (entry) {
+        entry.useCount += 1;
+        entry.lastUsedAt = ts;
+        entry.lastAccessedAt = ts;
+      }
+    }
+    this.catalog.recentUsages.unshift({ agentId, timestamp: ts, memoryIds: [...ids] });
+    if (this.catalog.recentUsages.length > MAX_RECENT_USAGES) {
+      this.catalog.recentUsages = this.catalog.recentUsages.slice(0, MAX_RECENT_USAGES);
+    }
+  }
+
+  /**
+   * Reads a scoped active detail:
+   * - When `recordUsageForAgentId` is omitted (`read-only` mode), runs completely lock-free & write-free!
+   * - When `recordUsageForAgentId` is set (`on` mode), reloads under lock and records usage atomically.
+   */
+  readScopedDetailAtomically(input: {
+    id: string;
+    scopes: readonly MemoryScope[];
+    recordUsageForAgentId?: string;
+  }): MemoryDetail | null {
+    if (!input.recordUsageForAgentId) {
+      return this.readConsistentSnapshot(() => {
+        if (!this.catalog.settings.enabled || input.scopes.length === 0) {
+          return null;
+        }
+        const entry = this.catalog.details.find((item) => item.id === input.id);
+        if (!entry) return null;
+        if (effectiveMemoryStatus(entry) !== "active") return null;
+        if (!isMemoryScopeVisible(entry.scope, input.scopes)) return null;
+        return this.materializeDetail(entry);
+      });
+    }
+
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      if (!this.catalog.settings.enabled || input.scopes.length === 0) {
+        return null;
+      }
+      const entry = this.catalog.details.find((item) => item.id === input.id);
+      if (!entry) return null;
+      if (effectiveMemoryStatus(entry) !== "active") return null;
+      if (!isMemoryScopeVisible(entry.scope, input.scopes)) return null;
+
+      const detail = this.materializeDetail(entry);
+      if (!detail) return null;
+      this.recordUsageUnlocked(input.recordUsageForAgentId!, [detail.id]);
+      this.saveCatalog();
+      return this.materializeDetail(entry);
+    });
+  }
+
+  readUserSummary(): string {
+    return this.readConsistentSnapshot(() => this.readSummarySafe());
+  }
+
+  getSettings(): MemoryCatalog["settings"] {
+    this.ensureFreshReadOnly();
+    return { ...this.catalog.settings };
+  }
+
+  getCatalogEntry(id: string): MemoryCatalogDetail | null {
+    return this.readConsistentSnapshot(() => {
+      const found = this.catalog.details.find((item) => item.id === id);
+      return found ? { ...found, scope: normalizeMemoryScope(found.scope) } : null;
+    });
+  }
+
+  getState(): MemoryState {
+    return this.readConsistentSnapshot(() => this.buildStateSnapshot());
+  }
+
+  private readSummarySafe(): string {
+    try {
+      return summaryUserContent(this.readSummaryRaw());
+    } catch (err) {
+      console.error("[personal-memory] Skipping unreadable summary.md:", err);
+      return "";
+    }
+  }
+
+  private buildStateSnapshot(): MemoryState {
+    const details = this.catalog.details.flatMap((entry) => {
+      const materialized = this.materializeDetail(entry);
+      return materialized ? [materialized] : [];
+    });
+    const summary = this.readSummarySafe();
+    const visibleIds = new Set(details.map((d) => d.id));
+    const recentUsages = this.catalog.recentUsages
+      .map((u) => ({ ...u, memoryIds: u.memoryIds.filter((id) => visibleIds.has(id)) }))
+      .filter((u) => u.memoryIds.length > 0);
+
+    return {
+      hostId: this.catalog.hostId,
+      rootPath: this.rootPath,
+      summaryPath: this.summaryPath,
+      summary,
+      settings: { ...this.catalog.settings },
+      details,
+      policies: [...this.catalog.policies],
+      scopePolicies: [...this.catalog.scopePolicies],
+      recentUsages,
+      statusCounts: countStatuses(details),
+      pendingExtractions: this.pendingExtractions,
+      lastExtractedAt: this.catalog.lastExtractedAt,
+      lastExtractionError: this.catalog.lastExtractionError,
+      lastConsolidatedAt: this.catalog.lastConsolidatedAt,
+    };
+  }
+
+  getDetailsForScopes(scopes: readonly MemoryScope[]): MemoryDetail[] {
+    if (scopes.length === 0) return [];
+    return this.readConsistentSnapshot(() =>
+      this.catalog.details.flatMap((entry) => {
+        if (!isMemoryScopeVisible(entry.scope, scopes)) return [];
+        const materialized = this.materializeDetail(entry);
+        return materialized ? [materialized] : [];
+      }),
+    );
+  }
+
+  getDetail(id: string): MemoryDetail | null {
+    return this.readConsistentSnapshot(() => {
+      const entry = this.catalog.details.find((item) => item.id === id);
+      if (!entry) return null;
+      return this.materializeDetail(entry);
+    });
+  }
+
+  update(input: MemoryUpdateInput): MemoryState {
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      return this.runAtomicStoreTransaction(() => {
+        const ts = nowIso();
+
+        if (input.settings) {
+          const prevEncrypted = this.catalog.settings.encryptAtRest;
+          const nextSettings = normalizeMemorySettings({
+            ...this.catalog.settings,
+            ...input.settings,
+          });
+          if (prevEncrypted !== nextSettings.encryptAtRest) {
+            this.rewrapAllFiles(prevEncrypted, nextSettings.encryptAtRest);
+            this.catalog.settings = nextSettings;
+          } else {
+            this.catalog.settings = nextSettings;
+            if (input.settings.encryptAtRest !== undefined) {
+              this.refreshSummaryIndex();
+            }
+          }
+        }
+
+        if (input.summary !== undefined) {
+          this.writeSummary(input.summary);
+        }
+
+        if (input.createDetail) {
+          const parsed = MemoryCreateDetailInputSchema.parse(input.createDetail);
+          const cleanTitle = parsed.title.trim();
+          const cleanContent = parsed.content.trim();
+          if (!cleanTitle || !cleanContent) {
+            throw new Error("Memory title and content must be non-empty.");
+          }
+          const scope = normalizeMemoryScope(parsed.scope);
+          const id = this.generateNonCollidingId();
+          const detail: MemoryCatalogDetail = {
+            id,
+            title: cleanTitle,
+            category: parsed.category,
+            keywords: uniqueStrings(parsed.keywords),
+            confidence: parsed.confidence,
+            sourceAgentIds: [parsed.sourceAgentId.trim()],
+            createdAt: ts,
+            updatedAt: ts,
+            lastAccessedAt: null,
+            scope,
+            origin: parsed.origin,
+            status: "active",
+            importance: parsed.importance,
+            sourceRefs: [{ agentId: parsed.sourceAgentId.trim(), timestamp: ts }],
+            validFrom: ts,
+            validUntil: parsed.validUntil,
+            supersedes: [],
+            useCount: 0,
+            helpfulCount: 0,
+            unhelpfulCount: 0,
+            lastUsedAt: null,
+            sensitive: parsed.sensitive,
+            encrypted: this.catalog.settings.encryptAtRest,
+            syncOrigin: { hostId: this.catalog.hostId, memoryId: id },
+          };
+          this.writeDetailContent(id, cleanContent, this.catalog.settings.encryptAtRest);
+          this.catalog.details.push(detail);
+          if (scope.type === "global") this.refreshSummaryIndex();
+        }
+
+        if (input.editDetail) {
+          const edit = MemoryEditDetailInputSchema.parse(input.editDetail);
+          const entry = this.catalog.details.find((item) => item.id === edit.id);
+          if (!entry) {
+            throw new Error(`Memory "${edit.id}" does not exist.`);
+          }
+          const prevWasGlobal = entry.scope.type === "global";
+          if (edit.title !== undefined) {
+            const cleanTitle = edit.title.trim();
+            if (!cleanTitle) throw new Error("Memory title cannot be empty.");
+            entry.title = cleanTitle;
+          }
+          if (edit.category !== undefined) entry.category = edit.category;
+          if (edit.keywords !== undefined) entry.keywords = uniqueStrings(edit.keywords);
+          if (edit.scope !== undefined) entry.scope = normalizeMemoryScope(edit.scope);
+          if (edit.status !== undefined) entry.status = edit.status;
+          if (edit.importance !== undefined) entry.importance = edit.importance;
+          if (edit.validUntil !== undefined) entry.validUntil = edit.validUntil;
+          if (edit.sensitive !== undefined) entry.sensitive = edit.sensitive;
+          if (edit.content !== undefined) {
+            const cleanContent = edit.content.trim();
+            if (!cleanContent) throw new Error("Memory content cannot be empty.");
+            this.rotateAndWriteDetailContent(
+              entry,
+              cleanContent,
+              this.catalog.settings.encryptAtRest,
+            );
+          }
+          entry.updatedAt = ts;
+          if (prevWasGlobal || entry.scope.type === "global") {
+            this.refreshSummaryIndex();
+          }
+        }
+
+        if (input.deleteDetailIds && input.deleteDetailIds.length > 0) {
+          const toDelete = new Set(input.deleteDetailIds);
+          const remaining: MemoryCatalogDetail[] = [];
+          const deletedEntries: MemoryCatalogDetail[] = [];
+          let deleteTouchedGlobal = false;
+          for (const entry of this.catalog.details) {
+            if (toDelete.has(entry.id)) {
+              if (entry.scope.type === "global") deleteTouchedGlobal = true;
+              deletedEntries.push(entry);
+            } else {
+              remaining.push(entry);
+            }
+          }
+          const stillReferencedStemsLower = new Set(
+            remaining.map((entry) => this.effectiveDiskPathForEntry(entry).toLowerCase()),
+          );
+          for (const entry of deletedEntries) {
+            for (const candidatePath of [
+              this.entryPrimaryPath(entry),
+              this.defaultDetailPath(entry.id),
+              this.legacyDetailPath(entry.id),
+            ]) {
+              if (!stillReferencedStemsLower.has(candidatePath.toLowerCase())) {
+                this.schedulePostCommitDelete(candidatePath);
+              }
+            }
+          }
+          this.catalog.details = remaining;
+          if (deleteTouchedGlobal) this.refreshSummaryIndex();
+        }
+
+        if (input.feedback) {
+          const entry = this.catalog.details.find((item) => item.id === input.feedback!.id);
+          if (!entry) {
+            throw new Error(`Memory "${input.feedback.id}" does not exist.`);
+          }
+          if (input.feedback.value === "helpful") entry.helpfulCount += 1;
+          if (input.feedback.value === "unhelpful") entry.unhelpfulCount += 1;
+          entry.status = feedbackToStatus(entry.status, input.feedback.value);
+          entry.updatedAt = ts;
+          if (entry.scope.type === "global") this.refreshSummaryIndex();
+        }
+
+        if (input.policyUpdates && input.policyUpdates.length > 0) {
+          this.catalog.policies = upsertConversationPolicies(
+            this.catalog.policies,
+            input.policyUpdates,
+          );
+        }
+
+        if (input.scopePolicyUpdates && input.scopePolicyUpdates.length > 0) {
+          this.catalog.scopePolicies = upsertScopePolicies(
+            this.catalog.scopePolicies,
+            input.scopePolicyUpdates,
+          );
+        }
+
+        if (input.deleteScopePolicyKeys && input.deleteScopePolicyKeys.length > 0) {
+          const toRemove = new Set(input.deleteScopePolicyKeys);
+          this.catalog.scopePolicies = this.catalog.scopePolicies.filter(
+            (p) => !toRemove.has(memoryScopeKey(p.scope)),
+          );
+        }
+
+        if (input.consolidate) {
+          this.consolidateInternal(ts);
+        }
+
+        this.saveCatalog();
+        return this.buildStateSnapshot();
+      });
+    });
+  }
+
+  upsertExtractedMemory(input: ExtractedMemoryInput): MemoryDetail | null {
+    return this.upsertExtractedMemoryWithStatus(input).detail;
+  }
+
+  upsertExtractedMemoryWithStatus(input: ExtractedMemoryInput): UpsertExtractedMemoryOutcome {
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      return this.runAtomicStoreTransaction(() => {
+        const ts = nowIso();
+        const title = input.title.trim();
+        const content = input.content.trim();
+        if (!title || !content) return { detail: null, changed: false };
+
+        const scope = normalizeMemoryScope(input.scope);
+        const origin: MemoryOrigin = input.origin ?? "automatic";
+
+        const existingIndex = this.findExistingIndex(input, title, scope);
+        if (existingIndex >= 0) {
+          const current = this.catalog.details[existingIndex]!;
+          const currentContent = this.readDetailContent(current.id) ?? "";
+
+          if (current.origin === "explicit" && origin !== "explicit") {
+            return { detail: this.materializeDetail(current), changed: false };
+          }
+
+          const contentChanged = normalizeContent(currentContent) !== normalizeContent(content);
+          const shouldSupersede =
+            contentChanged &&
+            ["preference", "fact", "decision", "project"].includes(input.category);
+
+          if (shouldSupersede) {
+            const prevWasGlobal = current.scope.type === "global";
+            current.status = "superseded";
+            current.updatedAt = ts;
+            const newId = this.generateNonCollidingId();
+            const { contentFile: _prevContentFile, ...currentBase } = current;
+            const revised: MemoryCatalogDetail = {
+              ...currentBase,
+              id: newId,
+              title,
+              category: input.category,
+              keywords: uniqueStrings([...current.keywords, ...input.keywords]),
+              confidence: Math.max(current.confidence, input.confidence),
+              sourceAgentIds: uniqueStrings([...current.sourceAgentIds, input.sourceAgentId]),
+              createdAt: ts,
+              updatedAt: ts,
+              scope,
+              origin,
+              status: "active",
+              importance: input.importance ?? current.importance,
+              sourceRefs: uniqueSourceRefs([
+                ...current.sourceRefs,
+                ...(input.sourceRef ? [MemorySourceRefSchema.parse(input.sourceRef)] : []),
+              ]),
+              validFrom: ts,
+              validUntil: input.validUntil === undefined ? current.validUntil : input.validUntil,
+              supersedes: [current.id],
+              sensitive: input.sensitive ?? current.sensitive,
+              encrypted: this.catalog.settings.encryptAtRest,
+              syncOrigin: { hostId: this.catalog.hostId, memoryId: newId },
+            };
+            this.writeNewDetailContent(newId, content, this.catalog.settings.encryptAtRest);
+            this.catalog.details.push(revised);
+            this.catalog.lastExtractedAt = ts;
+            this.catalog.lastExtractionError = null;
+            if (prevWasGlobal || scope.type === "global") this.refreshSummaryIndex();
+            this.saveCatalog();
+            return { detail: this.materializeDetail(revised), changed: true };
+          }
+
+          const prevWasGlobal = current.scope.type === "global";
+          current.title = title;
+          current.category = input.category;
+          current.keywords = uniqueStrings([...current.keywords, ...input.keywords]);
+          current.confidence = Math.max(current.confidence, input.confidence);
+          current.sourceAgentIds = uniqueStrings([
+            ...current.sourceAgentIds,
+            input.sourceAgentId,
+          ]);
+          current.updatedAt = ts;
+          current.scope = scope;
+          current.origin = origin;
+          current.status = "active";
+          current.importance = input.importance ?? current.importance;
+          if (input.sourceRef) {
+            current.sourceRefs = uniqueSourceRefs([
+              ...current.sourceRefs,
+              MemorySourceRefSchema.parse(input.sourceRef),
+            ]);
+          }
+          if (input.validUntil !== undefined) current.validUntil = input.validUntil;
+          if (input.sensitive !== undefined) current.sensitive = input.sensitive;
+          this.rotateAndWriteDetailContent(
+            current,
+            content,
+            this.catalog.settings.encryptAtRest,
+          );
+          this.catalog.lastExtractedAt = ts;
+          this.catalog.lastExtractionError = null;
+          if (prevWasGlobal || scope.type === "global") this.refreshSummaryIndex();
+          this.saveCatalog();
+          return { detail: this.materializeDetail(current), changed: true };
+        }
+
+        const id = this.generateNonCollidingId();
+        const created: MemoryCatalogDetail = {
+          id,
+          title,
+          category: input.category,
+          keywords: uniqueStrings(input.keywords),
+          confidence: input.confidence,
+          sourceAgentIds: [input.sourceAgentId],
+          createdAt: ts,
+          updatedAt: ts,
+          lastAccessedAt: null,
+          scope,
+          origin,
+          status: "active",
+          importance: input.importance ?? 0.5,
+          sourceRefs: input.sourceRef ? [MemorySourceRefSchema.parse(input.sourceRef)] : [],
+          validFrom: ts,
+          validUntil: input.validUntil ?? null,
+          supersedes: [],
+          useCount: 0,
+          helpfulCount: 0,
+          unhelpfulCount: 0,
+          lastUsedAt: null,
+          sensitive: input.sensitive ?? false,
+          encrypted: this.catalog.settings.encryptAtRest,
+          syncOrigin: { hostId: this.catalog.hostId, memoryId: id },
+        };
+        this.writeDetailContent(id, content, this.catalog.settings.encryptAtRest);
+        this.catalog.details.push(created);
+        this.catalog.lastExtractedAt = ts;
+        this.catalog.lastExtractionError = null;
+        if (scope.type === "global") this.refreshSummaryIndex();
+        this.saveCatalog();
+        return { detail: this.materializeDetail(created), changed: true };
+      });
+    });
+  }
+
+  consolidate(now = Date.now()): { expiredCount: number } {
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      return this.runAtomicStoreTransaction(() => {
+        const res = this.consolidateInternal(new Date(now).toISOString(), now);
+        this.saveCatalog();
+        return res;
+      });
+    });
+  }
+
+  exportPlaintext(): MemoryExportPayload {
+    return this.readConsistentSnapshot(() => {
+      const details = this.catalog.details.flatMap((entry) => {
+        const materialized = this.materializeDetail(entry);
+        if (!materialized) return [];
+        const { contentFile: _ignoredContentFile, ...entryWithoutContentFile } = entry;
+        return [
+          {
+            ...entryWithoutContentFile,
+            encrypted: false,
+            content: materialized.content,
+          },
+        ];
+      });
+      return {
+        version: 2,
+        exportedAt: nowIso(),
+        hostId: this.catalog.hostId,
+        summary: this.readSummarySafe(),
+        details,
+        policies: [...this.catalog.policies],
+        scopePolicies: [...this.catalog.scopePolicies],
+      };
+    });
+  }
+
+  importPlaintext(rawPayload: unknown, mode: "merge" | "replace" = "merge"): MemoryState {
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      const payload = MemoryExportSchema.parse(rawPayload);
+
+      if (mode === "merge") {
+        const snapshot: MemorySyncSnapshot = {
+          version: 2,
+          sourceHostId: payload.hostId,
+          capturedAt: payload.exportedAt,
+          summary: payload.summary,
+          details: payload.details.map((item) => ({
+            ...item,
+            scope: normalizeMemoryScope(item.scope),
+            syncOrigin: item.syncOrigin ?? { hostId: payload.hostId, memoryId: item.id },
+          })),
+          policies: payload.policies,
+          scopePolicies: payload.scopePolicies,
+        };
+        return this.mergeSyncSnapshot(snapshot);
+      }
+
+      return this.runAtomicStoreTransaction(() => {
+        const prevEntries = [...this.catalog.details];
+        const prevPathsLower = new Set(
+          prevEntries.flatMap((d) => [
+            this.entryPrimaryPath(d).toLowerCase(),
+            this.defaultDetailPath(d.id).toLowerCase(),
+            this.legacyDetailPath(d.id).toLowerCase(),
+          ]),
+        );
+
+        const idRemap = new Map<string, string>();
+        const seenIdsLower = new Set<string>();
+        const seenPathsLower = new Set<string>();
+
+        for (const item of payload.details) {
+          const candidatePathLower = this.defaultDetailPath(item.id).toLowerCase();
+          const collidesWithPrev = prevPathsLower.has(candidatePathLower);
+          const collidesInBatch =
+            seenIdsLower.has(item.id.toLowerCase()) || seenPathsLower.has(candidatePathLower);
+          let localId = collidesWithPrev || collidesInBatch ? generateUniqueMemoryId() : item.id;
+          while (
+            seenIdsLower.has(localId.toLowerCase()) ||
+            seenPathsLower.has(this.defaultDetailPath(localId).toLowerCase()) ||
+            prevPathsLower.has(this.defaultDetailPath(localId).toLowerCase())
+          ) {
+            localId = generateUniqueMemoryId();
+          }
+          idRemap.set(item.id, localId);
+          seenIdsLower.add(localId.toLowerCase());
+          seenPathsLower.add(this.defaultDetailPath(localId).toLowerCase());
+        }
+
+        const nextDetails: MemoryCatalogDetail[] = [];
+        for (const item of payload.details) {
+          const normalizedScope = normalizeMemoryScope(item.scope);
+          const localId = idRemap.get(item.id)!;
+
+          this.writeNewDetailContent(localId, item.content, this.catalog.settings.encryptAtRest);
+
+          const remappedSupersedes = uniqueStrings(
+            item.supersedes.map((oldId) => idRemap.get(oldId) ?? oldId),
+          );
+
+          nextDetails.push({
+            id: localId,
+            title: item.title.trim(),
+            category: item.category,
+            keywords: uniqueStrings(item.keywords),
+            confidence: item.confidence,
+            sourceAgentIds: uniqueStrings(item.sourceAgentIds),
+            createdAt: item.createdAt,
+            updatedAt: item.updatedAt,
+            lastAccessedAt: item.lastAccessedAt,
+            scope: normalizedScope,
+            origin: item.origin,
+            status: item.status,
+            importance: item.importance,
+            sourceRefs: uniqueSourceRefs(item.sourceRefs),
+            validFrom: item.validFrom,
+            validUntil: item.validUntil,
+            supersedes: remappedSupersedes,
+            useCount: item.useCount,
+            helpfulCount: item.helpfulCount,
+            unhelpfulCount: item.unhelpfulCount,
+            lastUsedAt: item.lastUsedAt,
+            sensitive: item.sensitive,
+            encrypted: this.catalog.settings.encryptAtRest,
+            syncOrigin: item.syncOrigin ?? { hostId: payload.hostId, memoryId: item.id },
+          });
+        }
+
+        const nextCatalog: MemoryCatalog = CatalogSchema.parse({
+          ...this.catalog,
+          details: nextDetails,
+          policies: payload.policies,
+          scopePolicies: payload.scopePolicies.map((p) => ({
+            ...p,
+            scope: normalizeMemoryScope(p.scope),
+          })),
+          recentUsages: [],
+        });
+
+        this.catalog = nextCatalog;
+        this.writeSummary(payload.summary);
+
+        const activePathsLower = new Set(
+          this.catalog.details.map((d) => this.entryPrimaryPath(d).toLowerCase()),
+        );
+        for (const oldEntry of prevEntries) {
+          for (const candidatePath of [
+            this.entryPrimaryPath(oldEntry),
+            this.defaultDetailPath(oldEntry.id),
+            this.legacyDetailPath(oldEntry.id),
+          ]) {
+            if (!activePathsLower.has(candidatePath.toLowerCase())) {
+              this.schedulePostCommitDelete(candidatePath);
+            }
+          }
+        }
+
+        this.saveCatalog();
+        return this.buildStateSnapshot();
+      });
+    });
+  }
+
+  getSyncSnapshot(): MemorySyncSnapshot {
+    return this.readConsistentSnapshot(() => {
+      const details: MemorySyncDetail[] = this.catalog.details.flatMap((entry) => {
+        const materialized = this.materializeDetail(entry);
+        if (!materialized) return [];
+        const { contentFile: _ignoredContentFile, ...entryWithoutContentFile } = entry;
+        return [
+          {
+            ...entryWithoutContentFile,
+            scope: normalizeMemoryScope(entry.scope),
+            content: materialized.content,
+            syncOrigin: entry.syncOrigin ?? { hostId: this.catalog.hostId, memoryId: entry.id },
+          },
+        ];
+      });
+      return MemorySyncSnapshotSchema.parse({
+        version: 2,
+        sourceHostId: this.catalog.hostId,
+        capturedAt: nowIso(),
+        summary: this.readSummarySafe(),
+        details,
+        policies: [...this.catalog.policies],
+        scopePolicies: [...this.catalog.scopePolicies],
+      });
+    });
+  }
+
+  mergeSyncSnapshot(rawSnapshot: MemorySyncSnapshot): MemoryState {
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      return this.runAtomicStoreTransaction(() => {
+        const snapshot = MemorySyncSnapshotSchema.parse(rawSnapshot);
+
+        const localSummary = this.readSummarySafe();
+        this.writeSummary(mergeMemorySyncSummaries(localSummary, snapshot.summary));
+
+      this.catalog.policies = mergeMemorySyncPolicies(this.catalog.policies, snapshot.policies);
+      this.catalog.scopePolicies = mergeMemorySyncScopePolicies(
+        this.catalog.scopePolicies,
+        snapshot.scopePolicies,
+      );
+
+      const byOrigin = new Map<string, number>();
+      for (let i = 0; i < this.catalog.details.length; i += 1) {
+        const entry = this.catalog.details[i]!;
+        const origin = entry.syncOrigin ?? { hostId: this.catalog.hostId, memoryId: entry.id };
+        entry.syncOrigin = origin;
+        byOrigin.set(memorySyncOriginKey(origin), i);
+      }
+
+      const mergeIdRemap = new Map<string, string>();
+      const reservedIdsLower = new Set(this.catalog.details.map((d) => d.id.toLowerCase()));
+      const reservedPathsLower = new Set(
+        this.catalog.details.flatMap((d) => [
+          this.entryPrimaryPath(d).toLowerCase(),
+          this.defaultDetailPath(d.id).toLowerCase(),
+          this.legacyDetailPath(d.id).toLowerCase(),
+        ]),
+      );
+      for (const incoming of snapshot.details) {
+        const originKey = memorySyncOriginKey(incoming.syncOrigin);
+        const existingIndex = byOrigin.get(originKey);
+        if (existingIndex !== undefined) {
+          mergeIdRemap.set(incoming.id, this.catalog.details[existingIndex]!.id);
+          continue;
+        }
+        const incomingPathLower = this.detailPath(incoming.id).toLowerCase();
+        const collision =
+          reservedIdsLower.has(incoming.id.toLowerCase()) ||
+          reservedPathsLower.has(incomingPathLower);
+        let localId = collision ? generateUniqueMemoryId() : incoming.id;
+        while (
+          reservedIdsLower.has(localId.toLowerCase()) ||
+          reservedPathsLower.has(this.detailPath(localId).toLowerCase())
+        ) {
+          localId = generateUniqueMemoryId();
+        }
+        mergeIdRemap.set(incoming.id, localId);
+        reservedIdsLower.add(localId.toLowerCase());
+        reservedPathsLower.add(this.detailPath(localId).toLowerCase());
+      }
+
+      for (const incoming of snapshot.details) {
+        const originKey = memorySyncOriginKey(incoming.syncOrigin);
+        const normalizedScope = normalizeMemoryScope(incoming.scope);
+        const existingIndex = byOrigin.get(originKey);
+        const remappedSupersedes = uniqueStrings(
+          incoming.supersedes.map((oldId) => mergeIdRemap.get(oldId) ?? oldId),
+        );
+
+        if (existingIndex === undefined) {
+          const localId = mergeIdRemap.get(incoming.id) ?? incoming.id;
+          const nextEntry: MemoryCatalogDetail = {
+            id: localId,
+            title: incoming.title.trim(),
+            category: incoming.category,
+            keywords: uniqueStrings(incoming.keywords),
+            confidence: incoming.confidence,
+            sourceAgentIds: uniqueStrings(incoming.sourceAgentIds),
+            createdAt: incoming.createdAt,
+            updatedAt: incoming.updatedAt,
+            lastAccessedAt: incoming.lastAccessedAt,
+            scope: normalizedScope,
+            origin: incoming.origin,
+            status: incoming.status,
+            importance: incoming.importance,
+            sourceRefs: uniqueSourceRefs(incoming.sourceRefs),
+            validFrom: incoming.validFrom,
+            validUntil: incoming.validUntil,
+            supersedes: remappedSupersedes,
+            useCount: incoming.useCount,
+            helpfulCount: incoming.helpfulCount,
+            unhelpfulCount: incoming.unhelpfulCount,
+            lastUsedAt: incoming.lastUsedAt,
+            sensitive: incoming.sensitive,
+            encrypted: this.catalog.settings.encryptAtRest,
+            syncOrigin: incoming.syncOrigin,
+          };
+          this.writeDetailContent(localId, incoming.content, this.catalog.settings.encryptAtRest, {
+            skipLegacyCleanup: true,
+          });
+          this.catalog.details.push(nextEntry);
+          byOrigin.set(originKey, this.catalog.details.length - 1);
+          continue;
+        }
+
+        const current = this.catalog.details[existingIndex]!;
+        const currentContent = this.readDetailContent(current.id) ?? "";
+        const incomingWins = incomingMemoryVersionWins(
+          {
+            updatedAt: current.updatedAt,
+            title: current.title,
+            content: currentContent,
+            status: current.status,
+          },
+          {
+            updatedAt: incoming.updatedAt,
+            title: incoming.title,
+            content: incoming.content,
+            status: incoming.status,
+          },
+        );
+
+        const mergedKeywords = uniqueStrings([...current.keywords, ...incoming.keywords]);
+        const mergedSourceRefs = uniqueSourceRefs([...current.sourceRefs, ...incoming.sourceRefs]);
+        const mergedAgents = uniqueStrings([...current.sourceAgentIds, ...incoming.sourceAgentIds]);
+        const mergedSupersedes = uniqueStrings([...current.supersedes, ...remappedSupersedes]);
+
+        if (incomingWins) {
+          current.title = incoming.title.trim();
+          current.category = incoming.category;
+          current.updatedAt = incoming.updatedAt;
+          current.scope = normalizedScope;
+          current.origin = incoming.origin;
+          current.status = incoming.status;
+          current.importance = incoming.importance;
+          current.validFrom = incoming.validFrom;
+          current.validUntil = incoming.validUntil;
+          current.sensitive = incoming.sensitive;
+          this.rotateAndWriteDetailContent(
+            current,
+            incoming.content,
+            this.catalog.settings.encryptAtRest,
+          );
+        } else {
+          current.encrypted = this.catalog.settings.encryptAtRest;
+        }
+        current.keywords = mergedKeywords;
+        current.sourceRefs = mergedSourceRefs;
+        current.sourceAgentIds = mergedAgents;
+        current.supersedes = mergedSupersedes;
+        current.confidence = Math.max(current.confidence, incoming.confidence);
+        current.useCount = Math.max(current.useCount, incoming.useCount);
+        current.helpfulCount = Math.max(current.helpfulCount, incoming.helpfulCount);
+        current.unhelpfulCount = Math.max(current.unhelpfulCount, incoming.unhelpfulCount);
+      }
+
+        this.refreshSummaryIndex();
+        this.saveCatalog();
+        return this.buildStateSnapshot();
+      });
+    });
+  }
+
+  clear(): MemoryState {
+    return withStoreLockSync(this.rootPath, () => {
+      this.reloadFromDiskForWrite();
+      return this.runAtomicStoreTransaction(() => {
+        for (const entry of this.catalog.details) {
+          this.schedulePostCommitDelete(this.entryPrimaryPath(entry));
+          this.schedulePostCommitDelete(this.defaultDetailPath(entry.id));
+          this.schedulePostCommitDelete(this.legacyDetailPath(entry.id));
+        }
+        this.writeSummary("");
+        this.catalog.details = [];
+        this.catalog.recentUsages = [];
+        this.catalog.lastExtractedAt = null;
+        this.catalog.lastExtractionError = null;
+        this.saveCatalog();
+        return this.buildStateSnapshot();
+      });
+    });
+  }
+
+  private generateNonCollidingId(): string {
+    const usedIdsLower = new Set(this.catalog.details.map((d) => d.id.toLowerCase()));
+    const usedPathsLower = new Set(
+      this.catalog.details.flatMap((d) => [
+        this.entryPrimaryPath(d).toLowerCase(),
+        this.defaultDetailPath(d.id).toLowerCase(),
+      ]),
+    );
+    while (true) {
+      const candidate = generateUniqueMemoryId();
+      const candidateDefaultLower = this.defaultDetailPath(candidate).toLowerCase();
+      if (
+        !usedIdsLower.has(candidate.toLowerCase()) &&
+        !usedPathsLower.has(candidateDefaultLower)
+      ) {
+        return candidate;
+      }
+    }
+  }
+
+  private consolidateInternal(ts: string, nowMs = Date.now()): { expiredCount: number } {
+    const retentionDays = this.catalog.settings.retentionDays;
+    let expiredCount = 0;
+
+    for (const entry of this.catalog.details) {
+      if (entry.status !== "active") continue;
+      if (entry.validUntil) {
+        const untilMs = new Date(entry.validUntil).getTime();
+        if (Number.isFinite(untilMs) && untilMs <= nowMs) {
+          entry.status = "expired";
+          entry.updatedAt = ts;
+          expiredCount += 1;
+          continue;
+        }
+      }
+      if (retentionDays > 0 && entry.origin === "automatic") {
+        const updatedMs = new Date(entry.updatedAt).getTime();
+        if (Number.isFinite(updatedMs) && nowMs - updatedMs >= retentionDays * 86_400_000) {
+          entry.status = "expired";
+          entry.updatedAt = ts;
+          expiredCount += 1;
+        }
+      }
+    }
+
+    this.catalog.lastConsolidatedAt = ts;
+    if (expiredCount > 0) this.refreshSummaryIndex();
+    return { expiredCount };
+  }
+
+  private findExistingIndex(
+    input: ExtractedMemoryInput,
+    title: string,
+    scope: MemoryScope,
+  ): number {
+    const targetKey = memoryScopeKey(scope);
+    if (input.id) {
+      const idx = this.catalog.details.findIndex(
+        (entry) =>
+          entry.id === input.id &&
+          effectiveMemoryStatus(entry) === "active" &&
+          memoryScopeKey(entry.scope) === targetKey,
+      );
+      if (idx >= 0) return idx;
+    }
+    return this.catalog.details.findIndex(
+      (entry) =>
+        effectiveMemoryStatus(entry) === "active" &&
+        entry.category === input.category &&
+        memoryScopeKey(entry.scope) === targetKey &&
+        normalizeTopic(entry.title) === normalizeTopic(title),
+    );
+  }
+
+  private entryPrimaryPath(entry: MemoryCatalogDetail): string {
+    if (entry.contentFile) {
+      return path.join(this.detailsDir, path.basename(entry.contentFile));
+    }
+    return this.defaultDetailPath(entry.id);
+  }
+
+  private effectiveDiskPathForEntry(entry: MemoryCatalogDetail): string {
+    const primary = this.entryPrimaryPath(entry);
+    if (entry.contentFile || existsSync(primary)) {
+      return primary;
+    }
+    return this.legacyDetailPath(entry.id);
+  }
+
+  private materializeDetail(
+    entry: MemoryCatalogDetail,
+    options?: { throwOnCorrupt?: boolean },
+  ): MemoryDetail | null {
+    const stagedInTx = this.activeTx ? this.pendingDetailWritesInTx.get(entry.id) : undefined;
+    if (stagedInTx) {
+      const { contentFile: _ignoredContentFile, ...publicEntry } = entry;
+      return {
+        ...publicEntry,
+        scope: normalizeMemoryScope(entry.scope),
+        path: stagedInTx.path,
+        charCount: stagedInTx.content.length,
+        content: stagedInTx.content,
+      };
+    }
+    const filePath = this.resolveReadableDetailPath(entry.id);
+    if (!filePath) return null;
+    try {
+      const content = this.cipher.decode(
+        readPrivateFileUtf8Sync(this.rootPath, filePath),
+        entry.encrypted,
+      );
+      const { contentFile: _ignoredContentFile, ...publicEntry } = entry;
+      return {
+        ...publicEntry,
+        scope: normalizeMemoryScope(entry.scope),
+        path: filePath,
+        charCount: content.length,
+        content,
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        this.transientReadMiss = true;
+        if (options?.throwOnCorrupt) {
+          throw err;
+        }
+        return null;
+      }
+      if (options?.throwOnCorrupt) {
+        throw err;
+      }
+      console.error(`[personal-memory] Skipping unreadable detail "${entry.id}":`, err);
+      return null;
+    }
+  }
+
+  private resolveReadableDetailPath(id: string): string | null {
+    const stagedInTx = this.activeTx ? this.pendingDetailWritesInTx.get(id) : undefined;
+    if (stagedInTx) return stagedInTx.path;
+    const entry = this.catalog.details.find((d) => d.id === id);
+    const primary = entry ? this.entryPrimaryPath(entry) : this.defaultDetailPath(id);
+    if (existsSync(primary)) return primary;
+    const legacy = this.legacyDetailPath(id);
+    if (legacy !== primary && existsSync(legacy)) {
+      const claimedByAnother = this.catalog.details.some(
+        (d) =>
+          d.id !== id &&
+          (this.entryPrimaryPath(d).toLowerCase() === legacy.toLowerCase() ||
+            this.defaultDetailPath(d.id).toLowerCase() === legacy.toLowerCase() ||
+            this.legacyDetailPath(d.id).toLowerCase() === legacy.toLowerCase()),
+      );
+      if (!claimedByAnother) {
+        return legacy;
+      }
+    }
+    this.transientReadMiss = true;
+    return null;
+  }
+
+  private readDetailContent(id: string, expectedEncrypted?: boolean): string | null {
+    const stagedInTx = this.activeTx ? this.pendingDetailWritesInTx.get(id) : undefined;
+    if (stagedInTx) return stagedInTx.content;
+    const filePath = this.resolveReadableDetailPath(id);
+    if (!filePath) return null;
+    const entry =
+      expectedEncrypted === undefined
+        ? this.catalog.details.find((d) => d.id === id)
+        : undefined;
+    return this.cipher.decode(
+      readPrivateFileUtf8Sync(this.rootPath, filePath),
+      expectedEncrypted ?? entry?.encrypted,
+    );
+  }
+
+  private recordBeforeWriteInTx(targetPath: string): void {
+    if (!this.activeTx) return;
+    const lower = targetPath.toLowerCase();
+    const alreadyBackedUp = this.activeTx.backups.some(
+      (b) => b.originalPath.toLowerCase() === lower,
+    );
+    const alreadyCreated = this.activeTx.createdPaths.some((p) => p.toLowerCase() === lower);
+    if (alreadyBackedUp || alreadyCreated) return;
+
+    if (existsSync(targetPath)) {
+      ensurePrivateSubdir(this.rootPath, this.txStagingDir);
+      const backupPath = path.join(this.txStagingDir, `${randomUUID()}.bak`);
+      const shouldEncryptBackup =
+        this.catalog.settings.encryptAtRest || this.activeTxEncryptBackups;
+      const rawUtf8 = readPrivateFileUtf8Sync(this.rootPath, targetPath);
+      const backupPayload = shouldEncryptBackup
+        ? this.cipher.encode(rawUtf8, true)
+        : rawUtf8;
+      writePrivateFileAtomicSync(backupPath, backupPayload, this.rootPath);
+      this.activeTx.backups.push({
+        originalPath: targetPath,
+        backupPath,
+        bakEncrypted: shouldEncryptBackup,
+      });
+    } else {
+      this.activeTx.createdPaths.push(targetPath);
+    }
+    this.flushTxJournal();
+  }
+
+  /**
+   * Used when enabling `encryptAtRest`: backs up a plaintext file as AES-256-GCM ciphertext in `.tx-staging/`
+   * and immediately removes the plaintext file BEFORE `saveCatalog()` commits, so zero plaintext remains on disk
+   * even if the process exits immediately after `saveCatalog()`!
+   */
+  private recordEncryptedBackupAndEagerRemoveInTx(targetPath: string): void {
+    if (!existsSync(targetPath)) return;
+    if (this.activeTx) {
+      const prevForce = this.activeTxEncryptBackups;
+      this.activeTxEncryptBackups = true;
+      try {
+        this.recordBeforeWriteInTx(targetPath);
+      } finally {
+        this.activeTxEncryptBackups = prevForce;
+      }
+    }
+    removePrivateFileSync(this.rootPath, targetPath);
+  }
+
+  private schedulePostCommitDelete(targetPath: string): void {
+    if (!existsSync(targetPath)) return;
+    if (!this.activeTx) {
+      removePrivateFileSync(this.rootPath, targetPath);
+      return;
+    }
+    const lower = targetPath.toLowerCase();
+    if (!this.activeTx.postCommitDeletePaths.some((p) => p.toLowerCase() === lower)) {
+      this.activeTx.postCommitDeletePaths.push(targetPath);
+      this.flushTxJournal();
+    }
+  }
+
+  private flushTxJournal(): void {
+    if (!this.activeTx) return;
+    writePrivateFileAtomicSync(
+      this.journalPath,
+      `${JSON.stringify(this.activeTx, null, 2)}\n`,
+      this.rootPath,
+    );
+  }
+
+  private cleanupTxStagingDir(): void {
+    if (!existsSync(this.txStagingDir)) return;
+    try {
+      for (const name of readdirSync(this.txStagingDir)) {
+        removePrivateFileSync(this.rootPath, path.join(this.txStagingDir, name));
+      }
+      rmSync(this.txStagingDir, { recursive: true, force: true });
+    } catch {
+      // Ignore non-fatal staging dir cleanup error.
+    }
+  }
+
+  private publishSummaryRespectingHandEdits(options: {
+    targetDiskString: string;
+    targetEncrypted: boolean;
+    preSummaryDiskDigest: string | null | undefined;
+    allowAdoptHandEdit: boolean;
+  }): void {
+    let stringToWrite = options.targetDiskString;
+    if (
+      !options.targetEncrypted &&
+      options.allowAdoptHandEdit &&
+      options.preSummaryDiskDigest !== undefined
+    ) {
+      const currentDiskDigest = sha256FileOrNull(this.summaryPath);
+      if (currentDiskDigest !== null && currentDiskDigest !== options.preSummaryDiskDigest) {
+        try {
+          const rawDisk = readPrivateFileUtf8Sync(this.rootPath, this.summaryPath);
+          if (!this.cipher.isEncrypted(rawDisk)) {
+            const handEditedBody = sanitizeUserSummaryBody(
+              summaryUserContent(this.cipher.decode(rawDisk, false)),
+            );
+            const markerIdx = options.targetDiskString.indexOf(SUMMARY_INDEX_MARKER);
+            const indexTail =
+              markerIdx >= 0
+                ? options.targetDiskString
+                    .slice(markerIdx + SUMMARY_INDEX_MARKER.length)
+                    .trim()
+                : "";
+            stringToWrite =
+              [handEditedBody, ...(indexTail ? [SUMMARY_INDEX_MARKER, indexTail] : [])]
+                .filter(Boolean)
+                .join("\n\n") + "\n";
+            this.catalog.committedSummary = handEditedBody;
+            this.catalog.summaryDigest = createHash("sha256")
+              .update(stringToWrite, "utf8")
+              .digest("hex");
+          }
+        } catch {
+          // Fall back to targetDiskString if summary.md cannot be read.
+        }
+      }
+    }
+    writePrivateFileAtomicSync(this.summaryPath, stringToWrite, this.rootPath);
+  }
+
+  private recoverInterruptedTransaction(): void {
+    if (!existsSync(this.journalPath)) {
+      this.cleanupTxStagingDir();
+      return;
+    }
+    const journal = StoreTxJournalSchema.parse(
+      JSON.parse(readPrivateFileUtf8Sync(this.rootPath, this.journalPath)),
+    );
+    const currentDigest = sha256FileOrNull(this.catalogPath);
+    if (currentDigest === journal.preCommitCatalogDigest) {
+      // Catalog never committed -> fail-closed rollback of created files, temp files, and encrypted/plaintext backups!
+      for (const created of journal.createdPaths) {
+        removePrivateFileSync(this.rootPath, created);
+      }
+      for (let i = journal.backups.length - 1; i >= 0; i -= 1) {
+        const item = journal.backups[i]!;
+        if (!existsSync(item.backupPath)) {
+          throw new Error(
+            `Transaction rollback failed: missing staging backup "${item.backupPath}" for "${item.originalPath}".`,
+          );
+        }
+        const rawBak = readPrivateFileUtf8Sync(this.rootPath, item.backupPath);
+        const restoredContent = item.bakEncrypted
+          ? this.cipher.decode(rawBak, true)
+          : rawBak;
+        writePrivateFileAtomicSync(item.originalPath, restoredContent, this.rootPath);
+      }
+      this.purgeTempFilesInStore();
+    } else {
+      // Digest changed -> strictly verify that `catalog.json` exists, parses cleanly, AND matches `journal.txId` before deleting anything!
+      if (!existsSync(this.catalogPath)) {
+        throw new Error(
+          "Transaction recovery failed: catalog.json is missing after pre-commit digest mismatch.",
+        );
+      }
+      const committedCatalog = this.parseCatalogFromDiskText(
+        readPrivateFileUtf8Sync(this.rootPath, this.catalogPath),
+      );
+      if (
+        !committedCatalog.lastCommittedTxId ||
+        committedCatalog.lastCommittedTxId !== journal.txId
+      ) {
+        throw new Error(
+          `Transaction recovery failed: catalog lastCommittedTxId "${committedCatalog.lastCommittedTxId ?? ""}" does not match journal txId "${journal.txId}".`,
+        );
+      }
+      const writtenLower = new Set<string>();
+      for (const detailWrite of journal.postCommitDetailWrites) {
+        const contentToWrite = detailWrite.payloadEncrypted
+          ? this.cipher.decode(detailWrite.payload, true)
+          : detailWrite.payload;
+        writePrivateFileAtomicSync(detailWrite.targetPath, contentToWrite, this.rootPath);
+        writtenLower.add(detailWrite.targetPath.toLowerCase());
+      }
+      if (journal.postCommitSummaryPayload) {
+        const summaryDiskContent = journal.postCommitSummaryPayload.payloadEncrypted
+          ? this.cipher.decode(journal.postCommitSummaryPayload.payload, true)
+          : journal.postCommitSummaryPayload.payload;
+        const targetEncrypted =
+          journal.postCommitSummaryPayload.targetEncrypted ??
+          committedCatalog.settings.encryptAtRest;
+        this.publishSummaryRespectingHandEdits({
+          targetDiskString: summaryDiskContent,
+          targetEncrypted,
+          preSummaryDiskDigest: journal.postCommitSummaryPayload.preSummaryDiskDigest,
+          allowAdoptHandEdit: true,
+        });
+      }
+      for (const delPath of journal.postCommitDeletePaths) {
+        if (!writtenLower.has(delPath.toLowerCase())) {
+          removePrivateFileSync(this.rootPath, delPath);
+        }
+      }
+      this.purgeTempFilesInStore();
+    }
+    removePrivateFileSync(this.rootPath, this.journalPath);
+    this.cleanupTxStagingDir();
+  }
+
+  private runAtomicStoreTransaction<T>(fn: () => T): T {
+    if (this.activeTx) {
+      return fn();
+    }
+    const prevCatalogSnapshot: MemoryCatalog = structuredClone(this.catalog);
+    const nextTx: StoreTxJournal = {
+      txId: randomUUID(),
+      preCommitCatalogDigest: sha256FileOrNull(this.catalogPath),
+      backups: [],
+      createdPaths: [],
+      postCommitDeletePaths: [],
+      postCommitDetailWrites: [],
+    };
+
+    try {
+      this.activeTx = nextTx;
+      this.activeTxCatalogCommitted = false;
+      this.activeTxForceEncryptJournal = false;
+      this.pendingSummaryInTx = null;
+      this.pendingDetailWritesInTx.clear();
+      this.flushTxJournal();
+
+      const result = fn();
+      const postDetailWrites = Array.from(this.pendingDetailWritesInTx.values());
+      const postSummary = this.pendingSummaryInTx as PendingSummaryStage | null;
+      const postDeletes = [...this.activeTx.postCommitDeletePaths];
+      this.activeTx = null;
+      this.activeTxEncryptBackups = false;
+      this.activeTxForceEncryptJournal = false;
+      this.pendingSummaryInTx = null;
+      this.pendingDetailWritesInTx.clear();
+
+      const writtenLower = new Set<string>();
+      for (const item of postDetailWrites) {
+        writePrivateFileAtomicSync(item.path, item.content, this.rootPath);
+        writtenLower.add(item.path.toLowerCase());
+      }
+      if (postSummary) {
+        this.publishSummaryRespectingHandEdits({
+          targetDiskString: postSummary.finalDiskString,
+          targetEncrypted: postSummary.targetEncrypted,
+          preSummaryDiskDigest: postSummary.preSummaryDiskDigest,
+          allowAdoptHandEdit: postSummary.preserveExternalHandEdit,
+        });
+      }
+      for (const delPath of postDeletes) {
+        if (!writtenLower.has(delPath.toLowerCase())) {
+          removePrivateFileSync(this.rootPath, delPath);
+        }
+      }
+      removePrivateFileSync(this.rootPath, this.journalPath);
+      this.cleanupTxStagingDir();
+      this.activeTxCatalogCommitted = false;
+      return result;
+    } catch (err) {
+      const wasCommitted = this.activeTxCatalogCommitted;
+      this.activeTx = null;
+      this.activeTxEncryptBackups = false;
+      this.activeTxForceEncryptJournal = false;
+      this.activeTxCatalogCommitted = false;
+      this.pendingSummaryInTx = null;
+      this.pendingDetailWritesInTx.clear();
+      // Always invalidate stat signature so subsequent reads NEVER serve stale in-memory state!
+      this.loaded = false;
+      this.lastStatSignature = "";
+      if (!wasCommitted) {
+        this.catalog = prevCatalogSnapshot;
+      }
+      try {
+        this.recoverInterruptedTransaction();
+      } catch (recoveryErr) {
+        console.error(
+          "[personal-memory] Transaction rollback failed (preserving .tx-journal.json fail-closed):",
+          recoveryErr,
+        );
+      }
+      this.loaded = false;
+      this.lastStatSignature = "";
+      throw err;
+    } finally {
+      this.activeTx = null;
+      this.activeTxEncryptBackups = false;
+      this.activeTxForceEncryptJournal = false;
+      this.activeTxCatalogCommitted = false;
+      this.pendingSummaryInTx = null;
+      this.pendingDetailWritesInTx.clear();
+    }
+  }
+
+  private writeNewDetailContent(id: string, content: string, encrypted: boolean): void {
+    const primary = this.defaultDetailPath(id);
+    this.recordBeforeWriteInTx(primary);
+    writePrivateFileAtomicSync(
+      primary,
+      this.cipher.encode(content, encrypted),
+      this.rootPath,
+    );
+  }
+
+  private writeDetailContent(
+    id: string,
+    content: string,
+    encrypted: boolean,
+    options?: { skipLegacyCleanup?: boolean },
+  ): void {
+    const primary = this.detailPath(id);
+    this.recordBeforeWriteInTx(primary);
+    writePrivateFileAtomicSync(
+      primary,
+      this.cipher.encode(content, encrypted),
+      this.rootPath,
+    );
+    if (!options?.skipLegacyCleanup) {
+      const legacy = this.legacyDetailPath(id);
+      if (legacy !== primary && existsSync(legacy)) {
+        const othersSharingLegacy = this.catalog.details.some(
+          (d) =>
+            d.id !== id &&
+            this.effectiveDiskPathForEntry(d).toLowerCase() === legacy.toLowerCase(),
+        );
+        if (!othersSharingLegacy) {
+          this.schedulePostCommitDelete(legacy);
+        }
+      }
+    }
+  }
+
+  /**
+   * Copy-on-write content rotation: writes updated content to a brand-new revision filename and schedules
+   * the previous file for post-commit removal so concurrent lock-free readers NEVER read new content under old scope!
+   */
+  private rotateAndWriteDetailContent(
+    entry: MemoryCatalogDetail,
+    content: string,
+    encrypted: boolean,
+    options?: { eagerEncryptAndUnlinkOld?: boolean },
+  ): void {
+    const oldPrimary = this.entryPrimaryPath(entry);
+    const oldDefault = this.defaultDetailPath(entry.id);
+    const oldLegacy = this.legacyDetailPath(entry.id);
+
+    const nextFileName = `${memoryIdToFileStem(entry.id)}--r${randomUUID().replace(/-/g, "").slice(0, 10)}.md`;
+    const nextPath = path.join(this.detailsDir, nextFileName);
+
+    this.recordBeforeWriteInTx(nextPath);
+    writePrivateFileAtomicSync(
+      nextPath,
+      this.cipher.encode(content, encrypted),
+      this.rootPath,
+    );
+
+    entry.contentFile = nextFileName;
+    entry.encrypted = encrypted;
+
+    const retireOldPath = (candidate: string) => {
+      if (candidate.toLowerCase() === nextPath.toLowerCase() || !existsSync(candidate)) {
+        return;
+      }
+      const claimedByAnother = this.catalog.details.some(
+        (d) =>
+          d.id !== entry.id &&
+          this.effectiveDiskPathForEntry(d).toLowerCase() === candidate.toLowerCase(),
+      );
+      if (claimedByAnother) return;
+      if (options?.eagerEncryptAndUnlinkOld) {
+        this.recordEncryptedBackupAndEagerRemoveInTx(candidate);
+      } else {
+        this.schedulePostCommitDelete(candidate);
+      }
+    };
+
+    retireOldPath(oldPrimary);
+    if (oldDefault !== oldPrimary) retireOldPath(oldDefault);
+    if (oldLegacy !== oldPrimary && oldLegacy !== oldDefault) retireOldPath(oldLegacy);
+  }
+
+  /**
+   * Used exclusively when downgrading `encryptAtRest: true -> false`:
+   * Stages the new plaintext detail revision encrypted in `.tx-journal.json` (and in memory for `this.activeTx`)
+   * WITHOUT writing any plaintext `.md` or `.tmp` file to disk until AFTER `saveCatalog()` commits `encryptAtRest: false`!
+   */
+  private stagePostCommitPlaintextDetailRotation(
+    entry: MemoryCatalogDetail,
+    plaintextContent: string,
+  ): void {
+    if (!this.activeTx) {
+      this.rotateAndWriteDetailContent(entry, plaintextContent, false);
+      return;
+    }
+    const oldPrimary = this.entryPrimaryPath(entry);
+    const oldDefault = this.defaultDetailPath(entry.id);
+    const oldLegacy = this.legacyDetailPath(entry.id);
+
+    const nextFileName = `${memoryIdToFileStem(entry.id)}--r${randomUUID().replace(/-/g, "").slice(0, 10)}.md`;
+    const nextPath = path.join(this.detailsDir, nextFileName);
+
+    entry.contentFile = nextFileName;
+    entry.encrypted = false;
+    this.pendingDetailWritesInTx.set(entry.id, { path: nextPath, content: plaintextContent });
+    this.activeTx.postCommitDetailWrites.push({
+      targetPath: nextPath,
+      payload: this.cipher.encode(plaintextContent, true),
+      payloadEncrypted: true,
+    });
+
+    const retireOldEncryptedPath = (candidate: string) => {
+      if (candidate.toLowerCase() === nextPath.toLowerCase() || !existsSync(candidate)) {
+        return;
+      }
+      const claimedByAnother = this.catalog.details.some(
+        (d) =>
+          d.id !== entry.id &&
+          this.effectiveDiskPathForEntry(d).toLowerCase() === candidate.toLowerCase(),
+      );
+      if (!claimedByAnother) {
+        this.schedulePostCommitDelete(candidate);
+      }
+    };
+
+    retireOldEncryptedPath(oldPrimary);
+    if (oldDefault !== oldPrimary) retireOldEncryptedPath(oldDefault);
+    if (oldLegacy !== oldPrimary && oldLegacy !== oldDefault) retireOldEncryptedPath(oldLegacy);
+    this.flushTxJournal();
+  }
+
+  private legacySummaryPath(): string {
+    return path.join(this.rootPath, "users", "default", "summary.md");
+  }
+
+  private readSummaryRaw(expectedEncrypted = this.catalog.settings.encryptAtRest): string {
+    if (this.pendingSummaryInTx) {
+      return this.pendingSummaryInTx.userBody;
+    }
+    if (this.activeTx && this.catalog.committedSummary !== undefined) {
+      return this.catalog.committedSummary;
+    }
+
+    // Outside active transactions (`!existsSync(journalPath)`), honor direct hand-edits to plaintext `summary.md` on disk!
+    // During an active transaction (`existsSync(journalPath)`), encrypted reads, or post-commit crash window, serve `committedSummary`
+    // directly from the atomic `catalog.json` snapshot so readers NEVER observe empty or uncommitted summaries!
+    const journalActive = existsSync(this.journalPath);
+    if (!expectedEncrypted && !journalActive && existsSync(this.summaryPath)) {
+      try {
+        const rawDisk = readPrivateFileUtf8Sync(this.rootPath, this.summaryPath);
+        return this.cipher.decode(rawDisk, false);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          if (this.catalog.committedSummary !== undefined) {
+            return this.catalog.committedSummary;
+          }
+          this.transientReadMiss = true;
+          return "";
+        }
+        throw err;
+      }
+    }
+
+    if (this.catalog.committedSummary !== undefined) {
+      return this.catalog.committedSummary;
+    }
+
+    if (existsSync(this.summaryPath)) {
+      try {
+        const rawDisk = readPrivateFileUtf8Sync(this.rootPath, this.summaryPath);
+        if (!expectedEncrypted && this.cipher.isEncrypted(rawDisk) && journalActive) {
+          this.transientReadMiss = true;
+          return "";
+        }
+        return this.cipher.decode(rawDisk, expectedEncrypted ? undefined : false);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          this.transientReadMiss = true;
+          return "";
+        }
+        throw err;
+      }
+    }
+    const legacyPath = this.legacySummaryPath();
+    if (existsSync(legacyPath)) {
+      try {
+        return this.cipher.decode(
+          readPrivateFileUtf8Sync(this.rootPath, legacyPath),
+          expectedEncrypted ? undefined : false,
+        );
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          this.transientReadMiss = true;
+          return "";
+        }
+        throw err;
+      }
+    }
+    return "";
+  }
+
+  private writeSummary(
+    userEditableContent: string,
+    encryptedOverride?: boolean,
+    options?: {
+      eagerEncryptAndUnlinkPlaintext?: boolean;
+      isIndexRefreshOnly?: boolean;
+    },
+  ): void {
+    const useEncrypted = encryptedOverride ?? this.catalog.settings.encryptAtRest;
+    const explicitSummaryAlreadyInTx =
+      this.pendingSummaryInTx !== null && !this.pendingSummaryInTx.preserveExternalHandEdit;
+    let effectiveContent = userEditableContent;
+    if (
+      !explicitSummaryAlreadyInTx &&
+      (options?.eagerEncryptAndUnlinkPlaintext || options?.isIndexRefreshOnly) &&
+      this.txObservedSummaryDiskDigest !== undefined
+    ) {
+      const currentSummaryDigest = sha256FileOrNull(this.summaryPath);
+      if (
+        currentSummaryDigest !== null &&
+        currentSummaryDigest !== this.txObservedSummaryDiskDigest
+      ) {
+        try {
+          const rawLatest = readPrivateFileUtf8Sync(this.rootPath, this.summaryPath);
+          if (!this.cipher.isEncrypted(rawLatest)) {
+            effectiveContent = summaryUserContent(this.cipher.decode(rawLatest, false));
+          }
+        } catch {
+          // Keep effectiveContent if summary.md disappeared concurrently.
+        }
+      }
+    }
+    const body = sanitizeUserSummaryBody(effectiveContent);
+    const combined = useEncrypted
+      ? `${body}\n`
+      : [body, SUMMARY_INDEX_MARKER, this.buildGlobalSummaryIndexBlock()]
+          .filter(Boolean)
+          .join("\n\n") + "\n";
+
+    const finalDiskString = this.cipher.encode(combined, useEncrypted);
+    const digest = createHash("sha256").update(finalDiskString, "utf8").digest("hex");
+    this.catalog.committedSummary = body;
+    this.catalog.summaryDigest = digest;
+
+    const legacyPath = this.legacySummaryPath();
+    if (options?.eagerEncryptAndUnlinkPlaintext || !this.activeTx) {
+      const prevForce = this.activeTxEncryptBackups;
+      if (useEncrypted) {
+        this.activeTxEncryptBackups = true;
+      }
+      try {
+        this.recordBeforeWriteInTx(this.summaryPath);
+      } finally {
+        this.activeTxEncryptBackups = prevForce;
+      }
+      writePrivateFileAtomicSync(this.summaryPath, finalDiskString, this.rootPath);
+      this.pendingSummaryInTx = null;
+      if (existsSync(legacyPath)) {
+        if (useEncrypted) {
+          this.recordEncryptedBackupAndEagerRemoveInTx(legacyPath);
+        } else {
+          this.schedulePostCommitDelete(legacyPath);
+        }
+      }
+      return;
+    }
+
+    // MVCC post-commit publication for both plaintext and encrypted updates:
+    // `committedSummary` commits atomically inside `catalog.json`, and `summary.md` updates post-commit!
+    const preDigest = this.txObservedSummaryDiskDigest;
+    const preserveExternalHandEdit =
+      Boolean(options?.isIndexRefreshOnly) && !explicitSummaryAlreadyInTx;
+    this.pendingSummaryInTx = {
+      userBody: body,
+      finalDiskString,
+      digest,
+      targetEncrypted: useEncrypted,
+      preSummaryDiskDigest: preDigest,
+      preserveExternalHandEdit,
+    };
+    const encryptJournalPayload = useEncrypted || this.activeTxForceEncryptJournal;
+    const journalSummaryPayload = encryptJournalPayload
+      ? this.cipher.encode(finalDiskString, true)
+      : finalDiskString;
+    this.activeTx.postCommitSummaryPayload = {
+      payload: journalSummaryPayload,
+      payloadEncrypted: encryptJournalPayload,
+      targetEncrypted: useEncrypted,
+      preSummaryDiskDigest: preDigest,
+      preserveExternalHandEdit,
+    };
+    this.flushTxJournal();
+    if (existsSync(legacyPath)) {
+      if (useEncrypted) {
+        this.recordEncryptedBackupAndEagerRemoveInTx(legacyPath);
+      } else {
+        this.schedulePostCommitDelete(legacyPath);
+      }
+    }
+  }
+
+  private refreshSummaryIndex(): void {
+    this.writeSummary(summaryUserContent(this.readSummaryRaw()), undefined, {
+      isIndexRefreshOnly: true,
+    });
+  }
+
+  private buildGlobalSummaryIndexBlock(): string {
+    const globalDetails = this.catalog.details
+      .filter((entry) => entry.scope.type === "global" && effectiveMemoryStatus(entry) === "active")
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+    if (globalDetails.length === 0) {
+      return "_No active global detail memories._";
+    }
+
+    const lines = ["## Global Detail Index", ""];
+    for (const entry of globalDetails) {
+      const materialized = this.materializeDetail(entry);
+      if (!materialized) continue;
+      const rel = relativeMemoryDocumentPath({
+        totalDocumentPath: this.summaryPath,
+        memoryRoot: this.rootPath,
+        childPath: materialized.path,
+      });
+      if (!rel) continue;
+      lines.push(
+        `- **${entry.title}** (${entry.category}): ${summarizeMemoryContent(materialized.content)} -> \`${rel}\``,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  private hasStrayStoreTempFiles(): boolean {
+    for (const filePath of listPrivateSubdirFilesSync(this.rootPath, this.detailsDir)) {
+      if (filePath.endsWith(".tmp")) return true;
+    }
+    for (const filePath of listPrivateSubdirFilesSync(this.rootPath, this.rootPath)) {
+      const base = path.basename(filePath);
+      if (
+        base.endsWith(".tmp") &&
+        !base.startsWith(".store.lock") &&
+        !base.startsWith(".store.reclaimed") &&
+        !base.startsWith(".tx-journal.json")
+      ) {
+        return true;
+      }
+    }
+    const indexDir = path.join(this.rootPath, "agent-indexes");
+    for (const filePath of listPrivateSubdirFilesSync(this.rootPath, indexDir)) {
+      if (filePath.endsWith(".tmp")) return true;
+    }
+    return false;
+  }
+
+  private purgeTempFilesInStore(): void {
+    for (const filePath of listPrivateSubdirFilesSync(this.rootPath, this.detailsDir)) {
+      if (filePath.endsWith(".tmp")) {
+        removePrivateFileSync(this.rootPath, filePath);
+      }
+    }
+    for (const filePath of listPrivateSubdirFilesSync(this.rootPath, this.rootPath)) {
+      const base = path.basename(filePath);
+      if (
+        base.endsWith(".tmp") &&
+        !base.startsWith(".store.lock") &&
+        !base.startsWith(".store.reclaimed") &&
+        !base.startsWith(".tx-journal.json")
+      ) {
+        removePrivateFileSync(this.rootPath, filePath);
+      }
+    }
+    const indexDir = path.join(this.rootPath, "agent-indexes");
+    for (const filePath of listPrivateSubdirFilesSync(this.rootPath, indexDir)) {
+      if (filePath.endsWith(".tmp")) {
+        removePrivateFileSync(this.rootPath, filePath);
+      }
+    }
+    const legacyUsersDir = path.join(this.rootPath, "users");
+    const legacyDefaultDir = path.join(legacyUsersDir, "default");
+    for (const dir of [legacyDefaultDir, legacyUsersDir]) {
+      for (const filePath of listPrivateSubdirFilesSync(this.rootPath, dir)) {
+        if (filePath.endsWith(".tmp")) {
+          removePrivateFileSync(this.rootPath, filePath);
+        }
+      }
+    }
+  }
+
+  private purgePlaintextArtifactsForEncryption(): void {
+    const indexDir = path.join(this.rootPath, "agent-indexes");
+    for (const filePath of listPrivateSubdirFilesSync(this.rootPath, indexDir)) {
+      removePrivateFileSync(this.rootPath, filePath);
+    }
+    this.purgeTempFilesInStore();
+  }
+
+  private pruneEmptyLegacyUsersDirs(): void {
+    const legacyUsersDir = path.join(this.rootPath, "users");
+    const legacyDefaultDir = path.join(legacyUsersDir, "default");
+    for (const dir of [legacyDefaultDir, legacyUsersDir]) {
+      try {
+        if (existsSync(dir) && readdirSync(dir).length === 0) {
+          rmdirSync(dir);
+        }
+      } catch {
+        // Non-fatal empty legacy dir cleanup.
+      }
+    }
+  }
+
+  private rewrapAllFiles(wasEncrypted: boolean, nextEncrypted: boolean): void {
+    // Phase 1: Strictly verify that EVERY catalog entry has a readable detail file and decodes cleanly BEFORE touching disk!
+    const currentSummary = summaryUserContent(this.readSummaryRaw(wasEncrypted));
+    const decodedBodies = new Map<string, string>();
+    for (const entry of this.catalog.details) {
+      const filePath = this.resolveReadableDetailPath(entry.id);
+      if (!filePath) {
+        throw new Error(
+          `Cannot change encryption state because detail file for "${entry.id}" is missing or ambiguous.`,
+        );
+      }
+      const content = this.cipher.decode(
+        readPrivateFileUtf8Sync(this.rootPath, filePath),
+        entry.encrypted,
+      );
+      decodedBodies.set(entry.id, content);
+    }
+
+    // Phase 2:
+    // - Enabling encryption (`!wasEncrypted && nextEncrypted`): write ciphertext files, encrypt backups, and eagerly wipe plaintext BEFORE `saveCatalog()`!
+    // - Disabling encryption (`wasEncrypted && !nextEncrypted`): stage encrypted post-commit writes in `.tx-journal.json` so ZERO plaintext `.md` or `.tmp` files exist on disk BEFORE `saveCatalog()` commits `encryptAtRest: false`!
+    if (nextEncrypted) {
+      this.activeTxEncryptBackups = true;
+      this.purgePlaintextArtifactsForEncryption();
+    } else if (wasEncrypted) {
+      this.activeTxForceEncryptJournal = true;
+    }
+    for (const entry of this.catalog.details) {
+      const content = decodedBodies.get(entry.id)!;
+      if (wasEncrypted && !nextEncrypted) {
+        this.stagePostCommitPlaintextDetailRotation(entry, content);
+      } else {
+        this.rotateAndWriteDetailContent(entry, content, nextEncrypted, {
+          eagerEncryptAndUnlinkOld: nextEncrypted,
+        });
+      }
+    }
+    if (nextEncrypted) {
+      // Sweep any remaining unreferenced detail files (e.g. shared legacy stems such as `release-note.md`) before catalog commit!
+      const activePrimaryLower = new Set(
+        this.catalog.details.map((d) => this.entryPrimaryPath(d).toLowerCase()),
+      );
+      for (const filePath of listPrivateSubdirFilesSync(this.rootPath, this.detailsDir)) {
+        if (!activePrimaryLower.has(filePath.toLowerCase())) {
+          this.recordEncryptedBackupAndEagerRemoveInTx(filePath);
+        }
+      }
+    }
+    this.writeSummary(currentSummary, nextEncrypted, {
+      eagerEncryptAndUnlinkPlaintext: nextEncrypted && !wasEncrypted,
+    });
+    if (nextEncrypted) {
+      this.pruneEmptyLegacyUsersDirs();
+    }
+  }
+
+  private computeStatSignature(): string {
+    if (!existsSync(this.catalogPath)) return "";
+    try {
+      const st = statSync(this.catalogPath);
+      return `${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+      throw err;
+    }
+  }
+
+  private parseCatalogFromDiskText(rawText: string): MemoryCatalog {
+    const outerJson = JSON.parse(rawText) as Record<string, unknown>;
+    if (outerJson.encryptedCatalog === true) {
+      const env = EncryptedCatalogEnvelopeSchema.parse(outerJson);
+      const decryptedJson = JSON.parse(this.cipher.decode(env.payload, true)) as unknown;
+      return CatalogSchema.parse(decryptedJson);
+    }
+    if (outerJson.version === 3) {
+      if (!Array.isArray(outerJson.details)) {
+        throw new Error("Corrupted v3 catalog: details must be an array.");
+      }
+      return CatalogSchema.parse({
+        version: STORE_VERSION,
+        hostId: outerJson.hostId ?? this.defaultHostId,
+        settings: normalizeMemorySettings(
+          outerJson.settings as Partial<MemoryCatalog["settings"]>,
+        ),
+        details: outerJson.details,
+        policies: outerJson.policies ?? [],
+        scopePolicies: outerJson.scopePolicies ?? [],
+        recentUsages: outerJson.recentUsages ?? [],
+        lastExtractedAt: outerJson.lastExtractedAt ?? null,
+        lastExtractionError: outerJson.lastExtractionError ?? null,
+        lastConsolidatedAt: outerJson.lastConsolidatedAt ?? null,
+      });
+    }
+    return CatalogSchema.parse(outerJson);
+  }
+
+  /**
+   * Pure read-only refresh: ZERO `.store.lock`, ZERO `mkdir`, ZERO `chmod`, ZERO disk writes!
+   */
+  private ensureFreshReadOnly(): void {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (!existsSync(this.catalogPath)) {
+        if (!this.loaded || this.lastStatSignature !== "") {
+          this.catalog = createDefaultCatalog(this.defaultHostId);
+          this.loaded = true;
+          this.lastStatSignature = "";
+        }
+        return;
+      }
+      const sig = this.computeStatSignature();
+      if (!sig) continue;
+      if (!this.loaded || sig !== this.lastStatSignature) {
+        try {
+          const rawText = readPrivateFileUtf8Sync(this.rootPath, this.catalogPath);
+          const sigAfterRead = this.computeStatSignature();
+          if (sigAfterRead !== sig) {
+            if (attempt < 4) {
+              continue;
+            }
+            // Never cache `rawText` under a newer signature (`sigAfterRead`), or subsequent reads would stay stale!
+            this.catalog = this.parseCatalogFromDiskText(rawText);
+            this.loaded = true;
+            this.lastStatSignature = "";
+            return;
+          }
+          this.catalog = this.parseCatalogFromDiskText(rawText);
+          this.loaded = true;
+          this.lastStatSignature = sig;
+          return;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT" && attempt < 4) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      return;
+    }
+  }
+
+  /**
+   * Write-path refresh (called strictly under `withStoreLockSync`): recovers any interrupted journal,
+   * ensures private directories exist, and loads the latest catalog before mutating.
+   */
+  private reloadFromDiskForWrite(): void {
+    ensurePrivateRootDir(this.rootPath);
+    ensurePrivateSubdir(this.rootPath, this.detailsDir);
+    this.recoverInterruptedTransaction();
+    this.txObservedSummaryDiskDigest = sha256FileOrNull(this.summaryPath);
+
+    if (!existsSync(this.catalogPath)) {
+      if (!this.loaded || this.lastStatSignature !== "") {
+        const preExistingSummary = this.readSummarySafe();
+        this.catalog = createDefaultCatalog(this.defaultHostId);
+        this.loaded = true;
+        this.runAtomicStoreTransaction(() => {
+          this.writeSummary(preExistingSummary, undefined, { isIndexRefreshOnly: true });
+          this.saveCatalog();
+        });
+      }
+      this.txObservedSummaryDiskDigest = sha256FileOrNull(this.summaryPath);
+      return;
+    }
+
+    const rawText = readPrivateFileUtf8Sync(this.rootPath, this.catalogPath);
+    const outerJson = JSON.parse(rawText) as Record<string, unknown>;
+    const parsed = this.parseCatalogFromDiskText(rawText);
+    this.catalog = parsed;
+    this.loaded = true;
+
+    if (outerJson.version === 3) {
+      this.runAtomicStoreTransaction(() => {
+        this.writeSummary(this.readSummarySafe(), undefined, { isIndexRefreshOnly: true });
+        this.saveCatalog();
+      });
+      this.txObservedSummaryDiskDigest = sha256FileOrNull(this.summaryPath);
+      return;
+    }
+
+    // Before any new `.tx-journal.json` is opened, detect if a user hand-edited plaintext `summary.md` on disk and sync `committedSummary`!
+    if (!this.catalog.settings.encryptAtRest && existsSync(this.summaryPath)) {
+      const rawSummaryDisk = readPrivateFileUtf8Sync(this.rootPath, this.summaryPath);
+      const diskDigest = createHash("sha256").update(rawSummaryDisk, "utf8").digest("hex");
+      this.txObservedSummaryDiskDigest = diskDigest;
+      if (!this.catalog.summaryDigest || diskDigest !== this.catalog.summaryDigest) {
+        this.catalog.committedSummary = summaryUserContent(
+          this.cipher.decode(rawSummaryDisk, false),
+        );
+        this.catalog.summaryDigest = diskDigest;
+      }
+    } else if (this.catalog.committedSummary === undefined && existsSync(this.summaryPath)) {
+      const rawSummaryDisk = readPrivateFileUtf8Sync(this.rootPath, this.summaryPath);
+      const diskDigest = createHash("sha256").update(rawSummaryDisk, "utf8").digest("hex");
+      this.txObservedSummaryDiskDigest = diskDigest;
+      this.catalog.committedSummary = summaryUserContent(
+        this.cipher.decode(rawSummaryDisk, this.catalog.settings.encryptAtRest ? undefined : false),
+      );
+      this.catalog.summaryDigest = diskDigest;
+    }
+
+    if (this.catalog.settings.encryptAtRest && existsSync(this.legacySummaryPath())) {
+      removePrivateFileSync(this.rootPath, this.legacySummaryPath());
+    }
+    this.lastStatSignature = this.computeStatSignature();
+  }
+
+  private saveCatalog(): void {
+    this.catalog.revisionId = randomUUID();
+    if (this.activeTx?.txId) {
+      this.catalog.lastCommittedTxId = this.activeTx.txId;
+    }
+    const validated = CatalogSchema.parse(this.catalog);
+    const serialized = JSON.stringify(validated, null, 2);
+    const wirePayload = validated.settings.encryptAtRest
+      ? JSON.stringify(
+          {
+            version: STORE_VERSION,
+            hostId: validated.hostId,
+            encryptedCatalog: true,
+            payload: this.cipher.encode(serialized, true),
+          },
+          null,
+          2,
+        )
+      : serialized;
+
+    writePrivateFileAtomicSync(this.catalogPath, `${wirePayload}\n`, this.rootPath);
+    if (this.activeTx) {
+      this.activeTxCatalogCommitted = true;
+    }
+    this.lastStatSignature = this.computeStatSignature();
+  }
+}
