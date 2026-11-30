@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
@@ -59,6 +60,7 @@ export interface RegisterMemoryHooksOptions {
   server: PluginServerContext;
   service: MemoryService;
   projectResolver: WorkspaceProjectResolver;
+  onPaseoObserved?: (paseo: PaseoApi) => void;
   getSettings: () => PersonalMemoryPluginSettings;
 }
 
@@ -66,6 +68,7 @@ export function registerMemoryHooks({
   server,
   service,
   projectResolver,
+  onPaseoObserved,
   getSettings,
 }: RegisterMemoryHooksOptions): () => void {
   const mainMemoryTools = createMemoryAgentTools(service, projectResolver, {
@@ -98,6 +101,9 @@ export function registerMemoryHooks({
       };
     };
   }) => {
+    if (paseo && typeof (paseo as PaseoApi).agents?.create === "function") {
+      onPaseoObserved?.(paseo as PaseoApi);
+    }
     if (!paseo?.agents?.ref) return;
     service.setLiveAgentPlacementResolver(async (agentId) => {
       const refreshed = await paseo.agents!.ref!(agentId).refresh();

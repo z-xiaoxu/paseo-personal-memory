@@ -19,12 +19,14 @@ import { createChangeBroadcaster, registerMemoryRpcs } from "../server/rpc";
 import {
   HeuristicMemoryExtractor,
   OpenAICompatibleExtractor,
-  PaseoAgentMemoryExtractor,
+  resolvePaseoProviderSlashModel,
   testOpenAICompatibleConnection,
 } from "../server/service/extractor";
 import { MemoryService } from "../server/service/memory-service";
+import { MemoryScheduleRunner } from "../server/service/scheduler";
 import { createMemoryAgentTools } from "../server/tools";
 import {
+  DEFAULT_MEMORY_SCHEDULES,
   MEMORY_EXTRACTOR_AGENT_LABEL,
   personalMemorySettings,
   PersonalMemorySettingsSchema,
@@ -1561,8 +1563,8 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     expect(midSaveSvc.getState().details).toEqual([]);
   });
 
-  it("organizes memories with same-provider Paseo background agent, prevents extractor recursion, injects active primary-agent stewardship, and migrates legacy settings", async () => {
-    // 1. Legacy v1/v2 settings migrate cleanly to agent-inline / agent-background
+  it("prevents compactor recursion, injects active primary-agent stewardship, resolves provider/model, and migrates legacy settings", async () => {
+    // 1. Legacy v1–v4 settings migrate cleanly to v5 (stripping legacy extractorMode while preserving schedules)
     expect(
       personalMemorySettings.migrate?.(
         {
@@ -1574,7 +1576,7 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     ).toEqual({
       promoteWorkspaceOnArchive: false,
       showTimelineNotices: true,
-      extractorMode: "agent-inline",
+      schedules: DEFAULT_MEMORY_SCHEDULES,
     });
     expect(
       personalMemorySettings.migrate?.(
@@ -1587,103 +1589,47 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     ).toEqual({
       promoteWorkspaceOnArchive: true,
       showTimelineNotices: true,
-      extractorMode: "agent-inline",
+      schedules: DEFAULT_MEMORY_SCHEDULES,
     });
     expect(
       personalMemorySettings.migrate?.(
         {
           extractorMode: "agent-background",
         },
-        3,
+        4,
       ),
     ).toEqual({
       promoteWorkspaceOnArchive: true,
       showTimelineNotices: true,
-      extractorMode: "agent-background",
+      schedules: DEFAULT_MEMORY_SCHEDULES,
     });
 
-    // 2. PaseoAgentMemoryExtractor skips trivial chitchat and uses same provider in hidden auto-archiving background agent
-    const createdCalls: Array<Record<string, unknown>> = [];
-    let archiveCalls = 0;
+    // 2. `resolvePaseoProviderSlashModel` resolves provider default model into strict `"provider/model"` format
     const mockPaseo = {
-      agents: {
-        async create(opts: Record<string, unknown>) {
-          createdCalls.push(opts);
+      providers: {
+        async listModels(provider: string) {
           return {
-            async waitForFinish() {
-              return {
-                status: "idle",
-                final: null,
-                error: null,
-                lastMessage: JSON.stringify({
-                  memories: [
-                    {
-                      title: "包管理器约定",
-                      category: "project",
-                      content: "本仓库统一使用 pnpm 安装依赖。",
-                      keywords: ["pnpm", "依赖"],
-                      confidence: 0.92,
-                      importance: 0.85,
-                      scopeType: "project",
-                    },
-                  ],
-                }),
-              };
-            },
-            async archive() {
-              archiveCalls += 1;
-              return { archivedAt: new Date().toISOString() };
-            },
+            provider,
+            models: [
+              {
+                provider,
+                id: "claude-sonnet-4-6",
+                label: "Claude Sonnet 4.6",
+                isDefault: true,
+                isSelectable: true,
+              },
+            ],
           };
         },
       },
     };
-
-    const bgExtractor = new PaseoAgentMemoryExtractor();
-    // Trivial chitchat is skipped without spawning any agent
-    const trivial = await bgExtractor.extract({
-      prompt: "继续",
-      answer: "好的",
-      relatedMemories: [],
-      scopes: [{ type: "global" }],
-      extractionInstructions: [],
-      runtimeContext: {
-        paseo: mockPaseo as never,
-        sourceProvider: "claude",
-        sourceCwd: "/tmp/demo",
-      },
+    const slashModel = await resolvePaseoProviderSlashModel({
+      paseo: mockPaseo as never,
+      provider: "claude",
     });
-    expect(trivial).toEqual([]);
-    expect(createdCalls.length).toBe(0);
+    expect(slashModel).toBe("claude/claude-sonnet-4-6");
 
-    // Substantive turn spawns hidden background organizer with the exact conversation provider and archives it
-    const extracted = await bgExtractor.extract({
-      prompt: "我们这个仓库以后统一用 pnpm 装依赖，别用 npm 了",
-      answer: "收到，后续命令都会使用 pnpm。",
-      relatedMemories: [],
-      scopes: [{ type: "global" }, { type: "project", id: "prj_demo" }],
-      extractionInstructions: [],
-      runtimeContext: {
-        paseo: mockPaseo as never,
-        sourceProvider: "claude",
-        sourceCwd: "/tmp/demo",
-      },
-    });
-    expect(extracted.length).toBe(1);
-    expect(extracted[0]?.title).toBe("包管理器约定");
-    expect(createdCalls.length).toBe(1);
-    expect(createdCalls[0]?.background).toBe(true);
-    expect(createdCalls[0]?.autoArchive).toBe(true);
-    expect((createdCalls[0]?.config as { provider: string }).provider).toBe("claude");
-    expect((createdCalls[0]?.labels as Record<string, string>)[MEMORY_EXTRACTOR_AGENT_LABEL]).toBe(
-      "true",
-    );
-    expect((createdCalls[0]?.metadata as Record<string, string>)["personal-memory.mode"]).toBe(
-      "off",
-    );
-    expect(archiveCalls).toBe(1);
-
-    // 3. `agent.open.before` skips internal extractor agents (zero recursion) and injects proactive stewardship for primary agents
+    // 3. `agent.open.before` skips internal compactor agents (zero recursion) and injects proactive stewardship for primary agents
     const homeDir = createTempHome("pmem-agent-native-");
     const svc = new MemoryService({ store: new MemoryStore({ homeDir }) });
     const resolver = new WorkspaceProjectResolver();
@@ -1731,5 +1677,592 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
       { paseo: {} },
     )) as { appendSystemPrompt: string[] };
     expect(mainOpenRes.appendSystemPrompt.join("\n")).toContain("Active memory stewardship");
+  });
+
+  it("tracks query access in writable `on` mode and runs multi-schedule LRU/GC + explicit provider/model compaction", async () => {
+    const homeDir = createTempHome("pmem-scheduler-");
+    const store = new MemoryStore({ homeDir });
+    const service = new MemoryService({ store });
+    const resolver = new WorkspaceProjectResolver();
+    resolver.rememberFromHost("ws-sched", "prj_sched");
+    const tools = createMemoryAgentTools(service, resolver);
+
+    const searchTool = tools.find((t) => t.name === "memory_search")!;
+    const readTool = tools.find((t) => t.name === "memory_read")!;
+
+    // Seed 4 overlapping memories in `prj_sched`
+    const createdIds: string[] = [];
+    for (let i = 1; i <= 4; i += 1) {
+      const st = service.update({
+        createDetail: {
+          title: `构建脚本规范 ${i}`,
+          content: `提交前需运行 npm run verify（条目 ${i}）`,
+          category: "procedure",
+          keywords: ["verify", "npm"],
+          scope: { type: "project", id: "prj_sched" },
+          origin: "automatic",
+          importance: 0.7,
+        },
+      });
+      createdIds.push(st.details[st.details.length - 1]!.id);
+    }
+
+    const onToolCtx = {
+      agent: {
+        id: "agent-on-reader",
+        workspaceId: "ws-sched",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/tmp/demo",
+        title: "main",
+        background: false,
+        metadata: { "personal-memory.mode": "on" },
+      },
+      paseo: {} as never,
+      signal: new AbortController().signal,
+    };
+
+    const sRes = await searchTool.execute({ query: "npm verify" }, onToolCtx);
+    expect(sRes.isError).toBeUndefined();
+    const topSearchedId = (sRes.structuredContent as { items: Array<{ id: string }> }).items[0]!.id;
+    const rRes = await readTool.execute({ id: topSearchedId }, onToolCtx);
+    expect(rRes.isError).toBeUndefined();
+
+    // Writable `on` mode increments useCount on both `memory_search` and `memory_read` and sets lastUsedAt!
+    const refreshedEntry = store.getCatalogEntry(topSearchedId)!;
+    expect(refreshedEntry.useCount).toBe(2);
+    expect(refreshedEntry.lastUsedAt).not.toBeNull();
+
+    // Create a stale orphan index file >8 days old and verify `lru-gc` schedule prunes it
+    const orphanIndex = service.agentIndex.pathForAgent("orphan-agent", "prj_old", "ws_old");
+    mkdirSync(path.dirname(orphanIndex), { recursive: true, mode: 0o700 });
+    writeFileSync(orphanIndex, "# stale index\n", { mode: 0o600 });
+
+    const launchedConfigs: string[] = [];
+    const mockSchedulePaseo = {
+      providers: {
+        async snapshot() {
+          return {
+            entries: [
+              { provider: "antigravity", enabled: true, status: "ready" },
+              { provider: "codex", enabled: true, status: "ready" },
+            ],
+          };
+        },
+        async listModels(provider: string) {
+          return {
+            provider,
+            models: [{ provider, id: "gpt-6.2-sol", label: "GPT 6.2 Sol", isDefault: true }],
+          };
+        },
+      },
+      agents: {
+        async create(opts: { config: { provider: string } }) {
+          launchedConfigs.push(opts.config.provider);
+          return {
+            async waitForFinish() {
+              return {
+                status: "idle",
+                final: null,
+                error: null,
+                lastMessage: JSON.stringify({
+                  merges: [
+                    {
+                      sourceIds: [createdIds[0], createdIds[1]],
+                      title: "统一构建校验规范",
+                      category: "procedure",
+                      content: "代码变更后统一执行 npm run verify 进行类型、测试与打包检查。",
+                      keywords: ["verify", "测试"],
+                      importance: 0.88,
+                    },
+                  ],
+                }),
+              };
+            },
+            async archive() {
+              return { archivedAt: new Date().toISOString() };
+            },
+          };
+        },
+      },
+    };
+
+    const scheduler = new MemoryScheduleRunner({
+      service,
+      getPaseo: () => mockSchedulePaseo as never,
+    });
+    scheduler.syncSchedules([
+      {
+        id: "sched-custom-lru",
+        name: "每 6 小时 LRU 淘汰",
+        enabled: true,
+        kind: "lru-gc",
+        intervalHours: 6,
+        provider: "auto",
+        model: "",
+      },
+      {
+        id: "sched-custom-codex",
+        name: "Codex 定时合并",
+        enabled: true,
+        kind: "agent-compact",
+        intervalHours: 24,
+        provider: "codex",
+        model: "gpt-6.2-astra",
+      },
+    ]);
+
+    // Prune orphan index when running consolidate far enough in the future (8 days)
+    const futureConsolidate = await service.consolidateAsync(Date.now() + 8 * 86_400_000);
+    expect(futureConsolidate.prunedIndexesCount).toBe(1);
+    expect(existsSync(orphanIndex)).toBe(false);
+
+    const runResult = await scheduler.executeSchedule("sched-custom-codex");
+    expect(runResult.ok).toBe(true);
+    expect(launchedConfigs).toEqual(["codex/gpt-6.2-astra"]);
+    expect(runResult.summary).toContain("codex/gpt-6.2-astra");
+    expect(runResult.summary).toContain("合并 2 条为 1 条");
+
+    const statuses = scheduler.getStatuses();
+    expect(statuses.find((s) => s.id === "sched-custom-codex")?.lastError).toBeNull();
+    scheduler.stop();
+  });
+
+  it("prevents queued query usage writes after switching to read-only, guards workspace archive vs compaction, handles 720h timers safely, and preserves non-index files", async () => {
+    const homeDir = createTempHome("pmem-codex-fixes-");
+    const store = new MemoryStore({ homeDir });
+    const service = new MemoryService({ store });
+    const resolver = new WorkspaceProjectResolver();
+    resolver.rememberFromHost("ws-race", "prj_race");
+    const tools = createMemoryAgentTools(service, resolver);
+    const searchTool = tools.find((t) => t.name === "memory_search")!;
+
+    service.update({
+      createDetail: {
+        title: "并发只读测试记忆",
+        content: "队列等待期间切为 read-only 不应增加 useCount",
+        category: "fact",
+        keywords: ["并发", "只读"],
+        scope: { type: "project", id: "prj_race" },
+      },
+    });
+    const targetId = service.getState().details[0]!.id;
+
+    // 1. Queue a blocker on `service.enqueueWrite`, start `memory_search` in `on` mode, flip live host metadata to `read-only` BEFORE queue drains -> ZERO useCount / catalog write!
+    let liveAgentMode: "on" | "read-only" = "on";
+    const mockLivePaseo = {
+      agents: {
+        ref(id: string) {
+          return {
+            async refresh() {
+              return {
+                agent: {
+                  id,
+                  workspaceId: "ws-race",
+                  background: false,
+                  labels: {},
+                  metadata: { "personal-memory.mode": liveAgentMode },
+                },
+              };
+            },
+          };
+        },
+      },
+    };
+
+    let releaseBlocker!: () => void;
+    const blockerGate = new Promise<void>((r) => {
+      releaseBlocker = r;
+    });
+    const blockerTask = service.enqueueWrite(() => blockerGate);
+    const catalogSnapshotBeforeRoSwitch = readFileSync(
+      path.join(store.rootPath, "catalog.json"),
+      "utf8",
+    );
+
+    const searchPromise = searchTool.execute(
+      { query: "并发 只读" },
+      {
+        agent: {
+          id: "agent-switch-ro",
+          workspaceId: "ws-race",
+          parentAgentId: null,
+          provider: "antigravity",
+          cwd: "/tmp/demo",
+          title: "main",
+          background: false,
+          metadata: { "personal-memory.mode": "on" },
+        },
+        paseo: mockLivePaseo as never,
+        signal: new AbortController().signal,
+      },
+    );
+
+    // Wait a tick so `searchTool` reaches `enqueueWrite`, then switch live mode to `read-only` and release blocker!
+    await new Promise((r) => setTimeout(r, 15));
+    liveAgentMode = "read-only";
+    releaseBlocker();
+    await blockerTask;
+    const searchOut = await searchPromise;
+    expect(searchOut.isError).toBeUndefined();
+    expect(store.getCatalogEntry(targetId)?.useCount).toBe(0);
+    expect(readFileSync(path.join(store.rootPath, "catalog.json"), "utf8")).toBe(
+      catalogSnapshotBeforeRoSwitch,
+    );
+
+    // 2. Duplicate schedule IDs rejected by schema, and 720h schedule does NOT overflow Node 32-bit timer into a 1ms loop!
+    expect(
+      PersonalMemorySettingsSchema.safeParse({
+        schedules: [
+          { id: "dup-1", name: "A", enabled: true, kind: "lru-gc", intervalHours: 6, provider: "auto", model: "" },
+          { id: "dup-1", name: "B", enabled: true, kind: "lru-gc", intervalHours: 12, provider: "auto", model: "" },
+        ],
+      }).success,
+    ).toBe(false);
+
+    let consolidateSpyCount = 0;
+    const origConsolidateAsync = service.consolidateAsync.bind(service);
+    service.consolidateAsync = async (...args) => {
+      consolidateSpyCount += 1;
+      return origConsolidateAsync(...args);
+    };
+
+    const longRunner = new MemoryScheduleRunner({
+      service,
+      getPaseo: () => undefined,
+    });
+    longRunner.syncSchedules([
+      {
+        id: "sched-720h",
+        name: "30 天长周期任务",
+        enabled: true,
+        kind: "lru-gc",
+        intervalHours: 720,
+        provider: "auto",
+        model: "",
+      },
+    ]);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(consolidateSpyCount).toBe(0);
+    longRunner.stop();
+
+    // 3. Workspace archive epoch blocks stale workspace compaction commit!
+    for (let i = 1; i <= 2; i += 1) {
+      service.update({
+        createDetail: {
+          title: `工作区临时笔记 ${i}`,
+          content: `内容 ${i}`,
+          scope: { type: "workspace", id: "ws-arch-race" },
+        },
+      });
+    }
+    const wsItems = service
+      .getState()
+      .details.filter((d) => d.scope.type === "workspace" && d.scope.id === "ws-arch-race");
+    const epochBeforeArchive = service.getWorkspaceArchiveEpoch("ws-arch-race");
+    await service.beginWorkspaceArchiveAsync("ws-arch-race");
+
+    const wsCompacted = await service.applyScheduledCompaction(
+      { type: "workspace", id: "ws-arch-race" },
+      [
+        {
+          sourceIds: wsItems.map((w) => w.id),
+          title: "不应写入已归档工作区的合并项",
+          category: "project",
+          content: "已归档拦截",
+          keywords: [],
+          importance: 0.8,
+        },
+      ],
+      { expectedWorkspaceEpoch: epochBeforeArchive },
+    );
+    expect(wsCompacted).toEqual({ mergedGroups: 0, supersededCount: 0 });
+
+    // 4. `pruneStaleIndexes` preserves non-index backup files in `agent-indexes/`!
+    const customBackup = path.join(store.rootPath, "agent-indexes", "my-manual-notes.bak");
+    mkdirSync(path.dirname(customBackup), { recursive: true, mode: 0o700 });
+    writeFileSync(customBackup, "keep me", { mode: 0o600 });
+    const pruned = service.agentIndex.pruneStaleIndexes(
+      new Set(),
+      7 * 86_400_000,
+      Date.now() + 30 * 86_400_000,
+    );
+    expect(pruned).toBe(0);
+    expect(existsSync(customBackup)).toBe(true);
+
+    // 5. Switching session to `off` while `memory_search` waits on `enqueueWrite` denies returning stale pre-queue items!
+    let liveOffSwitchMode: "on" | "off" = "on";
+    const mockOffSwitchPaseo = {
+      agents: {
+        ref(id: string) {
+          return {
+            async refresh() {
+              return {
+                agent: {
+                  id,
+                  workspaceId: "ws-race",
+                  background: false,
+                  labels: {},
+                  metadata: { "personal-memory.mode": liveOffSwitchMode },
+                },
+              };
+            },
+          };
+        },
+      },
+    };
+    let releaseOffBlocker!: () => void;
+    const offBlockerGate = new Promise<void>((r) => {
+      releaseOffBlocker = r;
+    });
+    const offBlockerTask = service.enqueueWrite(() => offBlockerGate);
+
+    const offSearchPromise = searchTool.execute(
+      { query: "并发 只读" },
+      {
+        agent: {
+          id: "agent-switch-off",
+          workspaceId: "ws-race",
+          parentAgentId: null,
+          provider: "antigravity",
+          cwd: "/tmp/demo",
+          title: "main",
+          background: false,
+          metadata: { "personal-memory.mode": "on" },
+        },
+        paseo: mockOffSwitchPaseo as never,
+        signal: new AbortController().signal,
+      },
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    liveOffSwitchMode = "off";
+    releaseOffBlocker();
+    await offBlockerTask;
+    const offSearchOut = await offSearchPromise;
+    expect(offSearchOut.isError).toBe(true);
+
+    // 6. Timer trigger skips paused schedules, excludes personal sensitive notes under `manual-only`, and lazily skips workspaces archived mid-run!
+    service.update({ settings: { sensitiveMemoryPolicy: "manual-only" } });
+    for (let i = 1; i <= 4; i += 1) {
+      service.update({
+        createDetail: {
+          title: `普通项目约定 ${i}`,
+          content: `常规代码约定内容 ${i}`,
+          scope: { type: "project", id: "prj_lazy_1" },
+        },
+      });
+      service.update({
+        createDetail: {
+          title: `第二工作区约定 ${i}`,
+          content: `第二工作区协作内容 ${i}`,
+          scope: { type: "workspace", id: "ws_lazy_2" },
+        },
+      });
+    }
+    service.saveAgentMemory(
+      { agentId: "main-explicit", projectId: "prj_lazy_1", modeOverride: "on" },
+      {
+        title: "体检病历备忘",
+        content: "患者病历记录编号 1024，不应发送至自动合并模型",
+        category: "fact",
+        keywords: ["病历"],
+        scope: { type: "project", id: "prj_lazy_1" },
+        importance: 0.7,
+      },
+    );
+
+    const sentPrompts: string[] = [];
+    const lazyPaseo = {
+      providers: {
+        async listModels(provider: string) {
+          return {
+            provider,
+            models: [{ provider, id: "gpt-6.2-sol", label: "GPT 6.2 Sol", isDefault: true }],
+          };
+        },
+      },
+      agents: {
+        async create(opts: { prompt: string }) {
+          sentPrompts.push(opts.prompt);
+          // While the first scope (`prj_lazy_1`) is running in the LLM, archive `ws_lazy_2`!
+          await service.beginWorkspaceArchiveAsync("ws_lazy_2");
+          return {
+            async waitForFinish() {
+              return {
+                status: "idle",
+                final: null,
+                error: null,
+                lastMessage: JSON.stringify({ merges: [] }),
+              };
+            },
+            async archive() {
+              return { archivedAt: new Date().toISOString() };
+            },
+          };
+        },
+      },
+    };
+
+    const lazyRunner = new MemoryScheduleRunner({
+      service,
+      getPaseo: () => lazyPaseo as never,
+    });
+    lazyRunner.syncSchedules([
+      {
+        id: "sched-paused",
+        name: "已暂停计划",
+        enabled: false,
+        kind: "agent-compact",
+        intervalHours: 6,
+        provider: "codex",
+        model: "gpt-6.2-sol",
+      },
+      {
+        id: "sched-lazy-active",
+        name: "按需取批合并",
+        enabled: true,
+        kind: "agent-compact",
+        intervalHours: 6,
+        provider: "codex",
+        model: "gpt-6.2-sol",
+      },
+    ]);
+
+    const timerOnPaused = await lazyRunner.executeSchedule("sched-paused", undefined, "timer");
+    expect(timerOnPaused.ok).toBe(false);
+    expect(sentPrompts.length).toBe(0);
+
+    const activeRun = await lazyRunner.executeSchedule("sched-lazy-active", undefined, "timer");
+    expect(activeRun.ok).toBe(true);
+    // Only `prj_lazy_1` was sent to LLM; `ws_lazy_2` was archived mid-run BEFORE its batch was read, and `"病历"` was excluded!
+    expect(sentPrompts.length).toBe(1);
+    expect(sentPrompts[0]).not.toContain("病历");
+    expect(sentPrompts[0]).not.toContain("第二工作区协作内容");
+    lazyRunner.stop();
+
+    // 7. Pausing an in-flight timer schedule resets `running: false` so re-enabling & running again succeeds,
+    //    disabled `scopePolicies` block compaction commit inside the lock, and cross-process archive is detected!
+    let unblockInFlightModel!: () => void;
+    const inFlightGate = new Promise<void>((r) => {
+      unblockInFlightModel = r;
+    });
+    const pauseTestPaseo = {
+      providers: {
+        async listModels(provider: string) {
+          return {
+            provider,
+            models: [{ provider, id: "gpt-6.2-sol", label: "GPT 6.2 Sol", isDefault: true }],
+          };
+        },
+      },
+      agents: {
+        async create() {
+          return {
+            async waitForFinish() {
+              await inFlightGate;
+              return {
+                status: "idle",
+                final: null,
+                error: null,
+                lastMessage: JSON.stringify({ merges: [] }),
+              };
+            },
+            async archive() {
+              unblockInFlightModel();
+              return { archivedAt: new Date().toISOString() };
+            },
+          };
+        },
+      },
+    };
+    const pauseRunner = new MemoryScheduleRunner({
+      service,
+      getPaseo: () => pauseTestPaseo as never,
+    });
+    pauseRunner.syncSchedules([
+      {
+        id: "sched-pause-midrun",
+        name: "运行中暂停测试",
+        enabled: true,
+        kind: "agent-compact",
+        intervalHours: 6,
+        provider: "codex",
+        model: "gpt-6.2-sol",
+      },
+    ]);
+    const runningTimerPromise = pauseRunner.executeSchedule(
+      "sched-pause-midrun",
+      undefined,
+      "timer",
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(pauseRunner.getStatuses()[0]?.running).toBe(true);
+
+    // Pause while running -> aborts in-flight run AND clears `running: true` so subsequent run is NOT stuck!
+    pauseRunner.syncSchedules([
+      {
+        id: "sched-pause-midrun",
+        name: "运行中暂停测试",
+        enabled: false,
+        kind: "agent-compact",
+        intervalHours: 6,
+        provider: "codex",
+        model: "gpt-6.2-sol",
+      },
+    ]);
+    const abortedMidRun = await runningTimerPromise;
+    expect(abortedMidRun.ok).toBe(false);
+    expect(pauseRunner.getStatuses()[0]?.running).toBe(false);
+
+    // Re-enable and run again -> NOT blocked by stale `running: true`!
+    pauseRunner.syncSchedules([
+      {
+        id: "sched-pause-midrun",
+        name: "运行中暂停测试",
+        enabled: true,
+        kind: "lru-gc",
+        intervalHours: 6,
+        provider: "auto",
+        model: "",
+      },
+    ]);
+    const rerunAfterPause = await pauseRunner.executeSchedule("sched-pause-midrun");
+    expect(rerunAfterPause.ok).toBe(true);
+    pauseRunner.stop();
+
+    // Disabling scopePolicy blocks `applyScheduledCompaction` under lock!
+    const prjItems = service
+      .getState()
+      .details.filter((d) => d.scope.type === "project" && d.scope.id === "prj_lazy_1");
+    service.update({
+      scopePolicyUpdates: [
+        {
+          scope: { type: "project", id: "prj_lazy_1" },
+          enabled: false,
+          extractionInstructions: "",
+        },
+      ],
+    });
+    const blockedByScopePolicy = await service.applyScheduledCompaction(
+      { type: "project", id: "prj_lazy_1" },
+      [
+        {
+          sourceIds: [prjItems[0]!.id, prjItems[1]!.id],
+          title: "被禁用作用域应拦截",
+          category: "project",
+          content: "不应写入",
+          keywords: [],
+          importance: 0.8,
+        },
+      ],
+    );
+    expect(blockedByScopePolicy).toEqual({ mergedGroups: 0, supersededCount: 0 });
+
+    // Cross-process archive detection: Process A marks workspace active, Process B archives on disk -> Process A detects archived!
+    service.markWorkspaceActive("ws-cross-proc");
+    expect(service.isWorkspaceArchived("ws-cross-proc")).toBe(false);
+    const peerService = new MemoryService({ store: new MemoryStore({ homeDir }) });
+    await peerService.beginWorkspaceArchiveAsync("ws-cross-proc");
+    expect(service.isWorkspaceArchived("ws-cross-proc")).toBe(true);
   });
 });

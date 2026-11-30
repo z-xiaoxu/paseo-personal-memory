@@ -7,7 +7,9 @@ export const DEFAULT_MEMORY_SETTINGS: MemorySettings = {
   maxRetrievedDetails: 3,
   autoConsolidate: true,
   showSources: true,
-  retentionDays: 0,
+  retentionDays: 90,
+  maxActiveMemories: 300,
+  inactiveGraceDays: 30,
   encryptAtRest: false,
   sensitiveMemoryPolicy: "exclude",
   maxCandidates: 24,
@@ -79,14 +81,62 @@ export function memoryFeedbackWeight(
   return (helpful + 1) / (helpful + unhelpful + 2);
 }
 
-export function memoryFreshnessWeight(
-  detail: Pick<MemoryDetail, "updatedAt">,
+export function memoryLastActiveMs(
+  detail: Pick<MemoryDetail, "updatedAt" | "lastUsedAt" | "lastAccessedAt">,
+): number {
+  const candidates = [detail.updatedAt, detail.lastUsedAt, detail.lastAccessedAt]
+    .filter((val): val is string => typeof val === "string" && val.length > 0)
+    .map((iso) => new Date(iso).getTime())
+    .filter((ms) => Number.isFinite(ms));
+  return candidates.length > 0 ? Math.max(...candidates) : 0;
+}
+
+/**
+ * Multi-dimensional weighted-LRU retention score combining:
+ * - Last-active recency (`max(updatedAt, lastUsedAt, lastAccessedAt)`)
+ * - Query/read frequency (`ln(1 + useCount)`)
+ * - Importance (`0..1`) & helpful/unhelpful feedback ratio
+ * - Explicit save protection bonus
+ */
+export function computeMemoryRetentionScore(
+  detail: Pick<
+    MemoryDetail,
+    | "updatedAt"
+    | "lastUsedAt"
+    | "lastAccessedAt"
+    | "useCount"
+    | "importance"
+    | "helpfulCount"
+    | "unhelpfulCount"
+    | "origin"
+  >,
   now = Date.now(),
 ): number {
-  const updatedAt = new Date(detail.updatedAt).getTime();
-  if (!Number.isFinite(updatedAt)) {
+  const lastActive = memoryLastActiveMs(detail);
+  const idleDays = lastActive > 0 ? Math.max(0, now - lastActive) / 86_400_000 : 365;
+  const recencyScore = Math.exp(-idleDays / 45);
+  const frequencyScore = Math.min(1, Math.log1p(Math.max(0, detail.useCount ?? 0)) / Math.log(21));
+  const importanceScore = Math.max(0, Math.min(1, detail.importance ?? 0.5));
+  const feedbackScore = memoryFeedbackWeight(detail);
+  const originBonus = detail.origin === "explicit" ? 0.15 : 0;
+
+  return (
+    0.4 * recencyScore +
+    0.25 * frequencyScore +
+    0.2 * importanceScore +
+    0.15 * feedbackScore +
+    originBonus
+  );
+}
+
+export function memoryFreshnessWeight(
+  detail: Pick<MemoryDetail, "updatedAt" | "lastUsedAt" | "lastAccessedAt">,
+  now = Date.now(),
+): number {
+  const activeMs = memoryLastActiveMs(detail);
+  if (!activeMs) {
     return 0.5;
   }
-  const ageDays = Math.max(0, now - updatedAt) / 86_400_000;
+  const ageDays = Math.max(0, now - activeMs) / 86_400_000;
   return Math.max(0.2, Math.exp(-ageDays / 180));
 }

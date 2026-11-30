@@ -17,8 +17,14 @@ import {
   selectMemoryScope,
 } from "../core/policy";
 import { retrieveRelevantMemoryMatches, type MemoryRetrievalMatch } from "../core/retrieval";
-import { validateMemoryFieldsSafety } from "../core/safety";
-import { MemoryStore } from "../core/store";
+import {
+  containsSensitivePersonalData,
+  validateMemoryFieldsSafety,
+} from "../core/safety";
+import {
+  MemoryStore,
+  type ExpectedCompactionSourceVersion,
+} from "../core/store";
 import type {
   MemoryCategory,
   MemoryDetail,
@@ -111,7 +117,10 @@ export class MemoryService {
   private readonly trackedContexts = new Map<string, AgentContextInput>();
   private readonly archivedWorkspaces = new Set<string>();
   private readonly workspaceArchiveEpochs = new Map<string, number>();
-  private readonly workspaceStateSeq = new Map<string, { seq: number; archived: boolean }>();
+  private readonly workspaceStateSeq = new Map<
+    string,
+    { seq: number; archived: boolean; epoch?: number }
+  >();
   private readonly queuedTurnKeys = new Set<string>();
   private writeQueue: Promise<unknown> = Promise.resolve();
   private extractionQueue: Promise<void> = Promise.resolve();
@@ -330,7 +339,8 @@ export class MemoryService {
     const cleanWs = workspaceId?.trim();
     if (!cleanWs) return;
     const seq = (this.workspaceStateSeq.get(cleanWs)?.seq ?? 0) + 1;
-    this.workspaceStateSeq.set(cleanWs, { seq, archived: false });
+    const currentEpoch = this.getWorkspaceArchiveEpoch(cleanWs);
+    this.workspaceStateSeq.set(cleanWs, { seq, archived: false, epoch: currentEpoch });
     this.archivedWorkspaces.delete(cleanWs);
     try {
       this.store.recordWorkspaceActiveIfArchived(cleanWs);
@@ -343,7 +353,8 @@ export class MemoryService {
     const cleanWs = workspaceId?.trim();
     if (!cleanWs) return;
     const seq = (this.workspaceStateSeq.get(cleanWs)?.seq ?? 0) + 1;
-    this.workspaceStateSeq.set(cleanWs, { seq, archived: false });
+    const currentEpoch = this.getWorkspaceArchiveEpoch(cleanWs);
+    this.workspaceStateSeq.set(cleanWs, { seq, archived: false, epoch: currentEpoch });
     this.archivedWorkspaces.delete(cleanWs);
     try {
       await this.store.recordWorkspaceActiveIfArchivedAsync(cleanWs);
@@ -356,17 +367,23 @@ export class MemoryService {
     const cleanWs = workspaceId?.trim();
     if (!cleanWs) return false;
     const memState = this.workspaceStateSeq.get(cleanWs);
-    if (memState) {
-      return memState.archived;
+    if (memState?.archived) {
+      return true;
     }
-    if (this.archivedWorkspaces.has(cleanWs)) return true;
+    if (!memState && this.archivedWorkspaces.has(cleanWs)) {
+      return true;
+    }
     try {
-      if (this.store.getWorkspaceArchiveState().archivedWorkspaces.has(cleanWs)) {
-        this.archivedWorkspaces.add(cleanWs);
-        return true;
+      const diskState = this.store.getWorkspaceArchiveState();
+      if (diskState.archivedWorkspaces.has(cleanWs)) {
+        const diskEpoch = diskState.workspaceArchiveEpochs[cleanWs] ?? 0;
+        if (!memState || diskEpoch > (memState.epoch ?? 0)) {
+          this.archivedWorkspaces.add(cleanWs);
+          return true;
+        }
       }
     } catch {
-      // Fall back to in-memory set when store is unreadable.
+      // Fall back to in-memory state when store is unreadable.
     }
     return false;
   }
@@ -632,12 +649,183 @@ export class MemoryService {
     return state;
   }
 
-  consolidate(now = Date.now()): { expiredCount: number; state: MemoryState } {
+  consolidate(now = Date.now()): {
+    expiredCount: number;
+    evictedCount: number;
+    purgedCount: number;
+    prunedIndexesCount: number;
+    state: MemoryState;
+  } {
+    const preState = this.store.getState();
+    if (!preState.settings.enabled) {
+      return {
+        expiredCount: 0,
+        evictedCount: 0,
+        purgedCount: 0,
+        prunedIndexesCount: 0,
+        state: preState,
+      };
+    }
     const res = this.store.consolidate(now);
     const state = this.store.getState();
+    if (!state.settings.enabled) {
+      return {
+        expiredCount: 0,
+        evictedCount: 0,
+        purgedCount: 0,
+        prunedIndexesCount: 0,
+        state,
+      };
+    }
+    const activePaths = new Set(
+      Array.from(this.trackedContexts.values()).map((c) =>
+        this.agentIndex.pathForAgent(c.agentId, c.projectId, c.workspaceId),
+      ),
+    );
+    const prunedIndexesCount = state.settings.encryptAtRest
+      ? 0
+      : this.agentIndex.pruneStaleIndexes(activePaths, undefined, now);
     this.refreshTrackedIndexes(state);
     this.onChanged(state);
-    return { expiredCount: res.expiredCount, state };
+    return {
+      expiredCount: res.expiredCount,
+      evictedCount: res.evictedCount,
+      purgedCount: res.purgedCount,
+      prunedIndexesCount,
+      state,
+    };
+  }
+
+  async consolidateAsync(
+    now = Date.now(),
+    options?: { signal?: AbortSignal },
+  ): Promise<{
+    expiredCount: number;
+    evictedCount: number;
+    purgedCount: number;
+    prunedIndexesCount: number;
+    state: MemoryState;
+  }> {
+    if (options?.signal?.aborted) {
+      return {
+        expiredCount: 0,
+        evictedCount: 0,
+        purgedCount: 0,
+        prunedIndexesCount: 0,
+        state: this.store.getState(),
+      };
+    }
+    const preState = this.store.getState();
+    if (!preState.settings.enabled) {
+      return {
+        expiredCount: 0,
+        evictedCount: 0,
+        purgedCount: 0,
+        prunedIndexesCount: 0,
+        state: preState,
+      };
+    }
+    const res = await this.store.consolidateAsync(now, options);
+    const state = this.store.getState();
+    if (options?.signal?.aborted || !state.settings.enabled) {
+      return {
+        expiredCount: res.expiredCount,
+        evictedCount: res.evictedCount,
+        purgedCount: res.purgedCount,
+        prunedIndexesCount: 0,
+        state,
+      };
+    }
+    const activePaths = new Set(
+      Array.from(this.trackedContexts.values()).map((c) =>
+        this.agentIndex.pathForAgent(c.agentId, c.projectId, c.workspaceId),
+      ),
+    );
+    const prunedIndexesCount = state.settings.encryptAtRest
+      ? 0
+      : this.agentIndex.pruneStaleIndexes(activePaths, undefined, now);
+    this.refreshTrackedIndexes(state);
+    this.onChanged(state);
+    return {
+      expiredCount: res.expiredCount,
+      evictedCount: res.evictedCount,
+      purgedCount: res.purgedCount,
+      prunedIndexesCount,
+      state,
+    };
+  }
+
+  async applyScheduledCompaction(
+    scope: MemoryScope,
+    merges: ReadonlyArray<{
+      sourceIds: readonly string[];
+      title: string;
+      category: MemoryCategory;
+      content: string;
+      keywords: readonly string[];
+      importance: number;
+    }>,
+    options?: {
+      expectedVersions?: ReadonlyMap<string, ExpectedCompactionSourceVersion>;
+      expectedWorkspaceEpoch?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<{ mergedGroups: number; supersededCount: number }> {
+    const normalizedScope = normalizeMemoryScope(scope);
+    const res = await this.store.applyCompactedMergeBatchAsync(normalizedScope, merges, {
+      expectedVersions: options?.expectedVersions,
+      signal: options?.signal,
+      preCommitCheck: () => {
+        if (options?.signal?.aborted) return false;
+        if (normalizedScope.type === "workspace") {
+          if (this.isWorkspaceArchived(normalizedScope.id)) {
+            return false;
+          }
+          if (
+            options?.expectedWorkspaceEpoch !== undefined &&
+            this.getWorkspaceArchiveEpoch(normalizedScope.id) !==
+              options.expectedWorkspaceEpoch
+          ) {
+            return false;
+          }
+        }
+        return true;
+      },
+    });
+    if (res.mergedGroups > 0) {
+      const state = this.store.getState();
+      this.refreshTrackedIndexes(state);
+      this.onChanged(state);
+    }
+    return res;
+  }
+
+  recordQueryAccessUnderActiveLock(
+    agent: AgentContextInput,
+    memoryIds: readonly string[],
+  ): number {
+    if (memoryIds.length === 0) return 0;
+    const state = this.store.getState();
+    const context = this.resolveAgentContext(agent, state);
+    if (!state.settings.enabled || context.mode !== "on" || context.scopes.length === 0) {
+      return 0;
+    }
+    const visibleIds = memoryIds.filter((id) => {
+      const entry = this.store.getCatalogEntry(id);
+      return entry !== null && isMemoryScopeVisible(entry.scope, context.scopes);
+    });
+    if (visibleIds.length === 0) return 0;
+    return this.store.recordUsageUnderActiveLock(agent.agentId, visibleIds);
+  }
+
+  async recordQueryAccessAsync(
+    agent: AgentContextInput,
+    memoryIds: readonly string[],
+  ): Promise<void> {
+    if (memoryIds.length === 0) return;
+    await this.store.runWithLockAsync(() => {
+      this.recordQueryAccessUnderActiveLock(agent, memoryIds);
+    });
   }
 
   promoteMemory(
@@ -719,6 +907,7 @@ export class MemoryService {
           scope: normalizedScope,
           origin: "explicit",
           importance: input.importance,
+          sensitive: containsSensitivePersonalData(`${input.title}\n${input.content}`),
           sourceAgentId: agent.agentId,
         },
       });

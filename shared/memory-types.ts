@@ -87,6 +87,8 @@ export const MemorySettingsSchema = z.object({
   autoConsolidate: z.boolean(),
   showSources: z.boolean(),
   retentionDays: z.number().int().min(0).max(3_650),
+  maxActiveMemories: z.number().int().min(10).max(10_000).default(300),
+  inactiveGraceDays: z.number().int().min(0).max(365).default(30),
   encryptAtRest: z.boolean(),
   sensitiveMemoryPolicy: z.enum(["exclude", "manual-only"]),
   maxCandidates: z.number().int().min(4).max(100),

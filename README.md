@@ -9,10 +9,11 @@
 
 ## 核心特性
 
-- **主 Agent 与 Subagent 协同分工（直接复用当前对话 Agent 能力）**：
-  - **主 Agent**：挂载 5 个原生记忆工具，支持两种原生整理模式：
-    - **当前对话 Agent 实时自整理（默认，零额外开销）**：主 Agent 在正常对话中自动识别长期偏好、项目规范与关键决策，同轮顺手调用 `memory_save` / `memory_feedback` 落盘，并附带“请记住”显式口令兜底。
-    - **后台同款 Agent 轮后异步整理（可选深度归纳）**：每轮有实质内容的对话结束后，用当前会话同一 Provider 拉起隐藏自动归档的 Paseo 后台 Agent 异步提炼与修订记忆。
+- **实时自整理 + 多定时任务加权 LRU 淘汰双引擎（职责正交，防存储无限膨胀）**：
+  - **实时自整理（零额外模型调用）**：直接由当前对话的主 Agent 在对话过程中自动识别长期偏好、项目规范与关键决策，同轮顺手调用 `memory_save` / `memory_feedback` 维护，并保留“请记住”显式口令兜底。
+  - **多定时整理任务（独立指定 Agent 与模型）**：支持在设置页配置多个周期性任务，既可定时运行零模型开销的**多维加权 LRU 淘汰 + 物理磁盘 GC**（综合最后被查询/读取时间、累计命中次数、重要度与反馈控制活跃水位线，物理清除超期历史 `.md` 与孤儿索引），也可为定时去重合并任务单独指定任意 Paseo Agent Provider（如 `antigravity`、`codex`、`claude`、`pi`）及其旗下的具体模型（如轻量 Flash 模型），并支持一键「立即执行」。
+- **主 Agent 与 Subagent 协同分工**：
+  - **主 Agent**：挂载 5 个原生记忆工具，在可写 `on` 模式下每次检索（`memory_search`）和精读（`memory_read`）都会自动刷新对应记忆的查询计数与最近访问时间，让高频使用的核心记忆自动续期保活。
   - **Subagent / 后台 Helper**：不触发自动提取（避免中间噪音污染长期记忆），仅挂载最小权限的 3 个工具（搜索、读取、显式写入），发现重要结论时通过 `memory_save` 主动写入共享作用域。
 - **四层隔离作用域**：支持 `global`（个人通用偏好）、`project`（绑定 Paseo 项目的仓库规范与架构决策）、`workspace`（当前任务的多 Agent 临时协作笔记）与 `assistant`（角色记忆），严格防止跨项目串扰。
 - **Workspace 归档自动沉淀**：归档工作区时，高价值协作结论（`decision` / 显式保存 / 点赞条目 / 高重要度）可自动晋升到所属 `project` 长期记忆，其余临时笔记自动过期。
@@ -194,10 +195,12 @@ paseo plugin remove personal-memory
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | 记忆总开关（`enabled`） | `true` | 全局开启或暂停记忆读写 |
-| 自动整理与沉淀记忆（`autoExtract`） | `true` | 允许主 Agent 在自然对话中自动沉淀长期记忆；关闭后仅响应手动保存 |
-| 记忆整理模式（`extractorMode`） | `agent-inline` | `agent-inline`（当前对话 Agent 实时自整理，零额外调用）或 `agent-background`（每轮结束后用当前同款 Agent Provider 拉起隐藏后台会话做深度归纳） |
+| 自动实时沉淀与整理记忆（`autoExtract`） | `true` | 开启后由当前对话的主 Agent 在对话中实时自整理长期记忆（零额外后台调用）；关闭后仅响应手动保存 |
+| 多定时整理任务（`schedules`） | 内置 6h LRU+GC 与 24h Agent 合并 | 支持增删多个定时任务，每个任务可独立设置周期、动作类型（`lru-gc` / `agent-compact`）、指定执行 Agent Provider 与具体模型，支持手动立即执行 |
+| 自动提取闲置过期天数（`retentionDays`） | `90` | 按最后活跃时间（含最后被查询/读取时间）判定闲置过期；常被查询的记忆自动续期，显式保存不因闲置过期 |
+| 活跃记忆容量上限（`maxActiveMemories`） | `300` | 超过上限时按多维加权 LRU 分数淘汰低价值旧记忆，防止长期膨胀 |
+| 历史物理清理宽限天数（`inactiveGraceDays`） | `30` | 已过期/被替代/标错的条目超过宽限期后，从磁盘彻底删除 `.md` 文件与目录记录 |
 | AES-256-GCM 静态加密（`encryptAtRest`） | `false` | 开启后本机生成 `content.key`，自动加密所有正文、`summary.md` 与 `catalog.json`，并清除明文索引 |
-| 自动提取保留天数（`retentionDays`） | `90` | 自动提取条目的过期保留天数（显式保存的记忆不受自动过期影响） |
 | 自动整理过期记忆（`autoConsolidate`） | `true` | 每完成 10 次提取自动触发一次过期整理 |
 | 归档工作区自动晋升（`promoteWorkspaceOnArchive`） | `true` | 工作区归档时自动将高价值协作记忆晋升至所属项目 |
 | 显示时间线提取通知（`showTimelineNotices`） | `true` | 后台自动保存新记忆后在时间线展示简洁卡片 |

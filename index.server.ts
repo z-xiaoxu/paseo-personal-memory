@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   personalMemorySettings,
@@ -10,25 +11,11 @@ import { MemoryStore } from "./server/core/store";
 import { registerMemoryHooks } from "./server/hooks";
 import { WorkspaceProjectResolver } from "./server/project-resolver";
 import { createChangeBroadcaster, registerMemoryRpcs } from "./server/rpc";
-import {
-  HeuristicMemoryExtractor,
-  PaseoAgentMemoryExtractor,
-} from "./server/service/extractor";
 import { MemoryService } from "./server/service/memory-service";
+import { MemoryScheduleRunner } from "./server/service/scheduler";
 
 function resolveMemoryHomeDir(): string {
   return process.env.PMEM_HOME?.trim() || path.join(os.homedir(), ".personal-memory");
-}
-
-function applyExtractorFromPluginSettings(
-  service: MemoryService,
-  settings: PersonalMemoryPluginSettings,
-): void {
-  if (settings.extractorMode === "agent-background") {
-    service.setExtractor(new PaseoAgentMemoryExtractor());
-  } else {
-    service.setExtractor(new HeuristicMemoryExtractor());
-  }
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -42,17 +29,32 @@ export default function contribute(server: PluginServerContext) {
     },
   });
 
-  let activeSettings: PersonalMemoryPluginSettings = PersonalMemorySettingsSchema.parse({});
+  let latestPaseo: PaseoApi | undefined;
+  const observePaseo = (paseo?: PaseoApi) => {
+    if (paseo) {
+      latestPaseo = paseo;
+    }
+  };
+
+  let activeSettings: PersonalMemoryPluginSettings = PersonalMemorySettingsSchema.parse({
+    schedules: [],
+  });
+  const scheduler = new MemoryScheduleRunner({
+    service,
+    getPaseo: () => latestPaseo,
+  });
+
   const settingsHandle = server.registerSettings(personalMemorySettings);
 
   const syncSettingsState = (state: Awaited<ReturnType<typeof settingsHandle.read>>) => {
     if (state.status !== "ready") {
       console.error(`[personal-memory] Invalid plugin settings: ${state.error}`);
-      service.setExtractor(new HeuristicMemoryExtractor());
+      // Do NOT start background schedule timers when persisted settings fail validation!
+      scheduler.syncSchedules([]);
       return;
     }
     activeSettings = state.values;
-    applyExtractorFromPluginSettings(service, activeSettings);
+    scheduler.syncSchedules(activeSettings.schedules);
   };
 
   void settingsHandle
@@ -60,6 +62,7 @@ export default function contribute(server: PluginServerContext) {
     .then(syncSettingsState)
     .catch((error) => {
       console.error("[personal-memory] Failed to load plugin settings:", error);
+      scheduler.syncSchedules([]);
     });
 
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
@@ -71,6 +74,8 @@ export default function contribute(server: PluginServerContext) {
     service,
     projectResolver,
     broadcaster,
+    scheduler,
+    onPaseoObserved: observePaseo,
     getSettings: () => activeSettings,
   });
 
@@ -78,10 +83,12 @@ export default function contribute(server: PluginServerContext) {
     server,
     service,
     projectResolver,
+    onPaseoObserved: observePaseo,
     getSettings: () => activeSettings,
   });
 
   return () => {
+    scheduler.stop();
     cleanupHooks();
     unsubscribeSettings();
   };

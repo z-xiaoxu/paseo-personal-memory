@@ -34,6 +34,8 @@ export const updateStoreSettingsRpc = defineRpc({
     autoExtract: z.boolean().optional(),
     encryptAtRest: z.boolean().optional(),
     retentionDays: z.number().int().min(0).max(3650).optional(),
+    maxActiveMemories: z.number().int().min(10).max(10000).optional(),
+    inactiveGraceDays: z.number().int().min(0).max(365).optional(),
   }),
   output: MemoryStateSchema,
 });
@@ -110,7 +112,39 @@ export const consolidateMemoriesRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     expiredCount: z.number().int().nonnegative(),
+    evictedCount: z.number().int().nonnegative().default(0),
+    purgedCount: z.number().int().nonnegative().default(0),
+    prunedIndexesCount: z.number().int().nonnegative().default(0),
     state: MemoryStateSchema,
+  }),
+});
+
+export const MemoryScheduleStatusItemSchema = z.object({
+  id: z.string(),
+  running: z.boolean(),
+  lastRunAt: z.string().nullable(),
+  lastSummary: z.string().nullable(),
+  lastError: z.string().nullable(),
+});
+export type MemoryScheduleStatusItem = z.infer<typeof MemoryScheduleStatusItemSchema>;
+
+export const getScheduleStatusesRpc = defineRpc({
+  name: "memory.get_schedule_statuses",
+  input: z.object({}),
+  output: z.object({
+    statuses: z.array(MemoryScheduleStatusItemSchema),
+  }),
+});
+
+export const runScheduleNowRpc = defineRpc({
+  name: "memory.run_schedule_now",
+  input: z.object({
+    scheduleId: z.string().trim().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    summary: z.string(),
+    status: MemoryScheduleStatusItemSchema.nullable(),
   }),
 });
 

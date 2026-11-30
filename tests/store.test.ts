@@ -872,4 +872,366 @@ describe("MemoryStore", () => {
     expect(downStore.getSettings().encryptAtRest).toBe(true);
     expect(downStore.getState().details[0]?.content).toBe("SUPER_SECRET_DOWNGRADE_BODY");
   });
+
+  it("supports query-aware Idle TTL, multi-dimensional weighted-LRU eviction, physical disk GC, and compaction merges", async () => {
+    const lruHome = createTempHome();
+    const lruStore = new MemoryStore({ homeDir: lruHome, hostId: "lru-host" });
+
+    const twentyDaysAgo = new Date(Date.now() - 20 * 86_400_000).toISOString();
+    lruStore.importPlaintext(
+      {
+        version: 2,
+        exportedAt: twentyDaysAgo,
+        hostId: "lru-host",
+        summary: "",
+        policies: [],
+        scopePolicies: [],
+        details: [
+          {
+            id: "auto-queried",
+            title: "高频查询的自动记忆",
+            category: "project",
+            keywords: ["port"],
+            content: "服务监听 9091",
+            confidence: 0.85,
+            sourceAgentIds: ["agent-a"],
+            createdAt: twentyDaysAgo,
+            updatedAt: twentyDaysAgo,
+            lastAccessedAt: null,
+            scope: { type: "project", id: "prj_lru" },
+            origin: "automatic",
+            status: "active",
+            importance: 0.6,
+            sourceRefs: [],
+            validFrom: twentyDaysAgo,
+            validUntil: null,
+            supersedes: [],
+            useCount: 0,
+            helpfulCount: 0,
+            unhelpfulCount: 0,
+            lastUsedAt: null,
+            sensitive: false,
+            encrypted: false,
+          },
+          {
+            id: "auto-stale",
+            title: "从未被查询的旧自动记忆",
+            category: "project",
+            keywords: ["legacy"],
+            content: "无人访问的临时记录",
+            confidence: 0.85,
+            sourceAgentIds: ["agent-a"],
+            createdAt: twentyDaysAgo,
+            updatedAt: twentyDaysAgo,
+            lastAccessedAt: null,
+            scope: { type: "project", id: "prj_lru" },
+            origin: "automatic",
+            status: "active",
+            importance: 0.6,
+            sourceRefs: [],
+            validFrom: twentyDaysAgo,
+            validUntil: null,
+            supersedes: [],
+            useCount: 0,
+            helpfulCount: 0,
+            unhelpfulCount: 0,
+            lastUsedAt: null,
+            sensitive: false,
+            encrypted: false,
+          },
+        ],
+      },
+      "replace",
+    );
+
+    lruStore.update({
+      settings: {
+        retentionDays: 7,
+        maxActiveMemories: 10,
+        inactiveGraceDays: 7,
+      },
+    });
+
+    // Querying `auto-queried` updates `lastUsedAt` & `useCount`, keeping it alive past the 7-day Idle TTL!
+    await lruStore.recordUsageAsync("agent-reader", ["auto-queried"]);
+    const staleDetailFile = lruStore.detailPath("auto-stale");
+    expect(existsSync(staleDetailFile)).toBe(true);
+
+    const firstConsolidate = await lruStore.consolidateAsync();
+    expect(firstConsolidate.expiredCount).toBe(1);
+    expect(lruStore.getCatalogEntry("auto-queried")?.status).toBe("active");
+    expect(lruStore.getCatalogEntry("auto-queried")?.useCount).toBe(1);
+    expect(lruStore.getCatalogEntry("auto-stale")?.status).toBe("expired");
+
+    // Advance 10 days into the future (past `inactiveGraceDays: 7`, while `retentionDays` is disabled for next check)
+    lruStore.update({ settings: { retentionDays: 0 } });
+    const futureNow = Date.now() + 10 * 86_400_000;
+    const gcConsolidate = await lruStore.consolidateAsync(futureNow);
+    expect(gcConsolidate.purgedCount).toBe(1);
+    expect(lruStore.getCatalogEntry("auto-stale")).toBeNull();
+    expect(existsSync(staleDetailFile)).toBe(false);
+
+    // Populate 12 active entries under `maxActiveMemories: 10`; verify weighted-LRU keeps queried & helpful entries
+    for (let i = 1; i <= 11; i += 1) {
+      lruStore.update({
+        createDetail: {
+          title: `候选记忆 ${i}`,
+          content: `内容 ${i}`,
+          category: "fact",
+          scope: { type: "project", id: "prj_lru" },
+          origin: "automatic",
+          importance: 0.3,
+        },
+      });
+    }
+    const allBeforeLru = lruStore.getState().details.filter((d) => d.status === "active");
+    expect(allBeforeLru.length).toBe(12);
+    const boostedTarget = allBeforeLru.find((d) => d.title === "候选记忆 1")!;
+    await lruStore.recordUsageAsync("agent-reader", [boostedTarget.id]);
+    await lruStore.recordUsageAsync("agent-reader", [boostedTarget.id]);
+    lruStore.update({ feedback: { id: boostedTarget.id, value: "helpful" } });
+
+    const capConsolidate = await lruStore.consolidateAsync();
+    expect(capConsolidate.evictedCount).toBe(2);
+    const activeAfterCap = lruStore.getState().details.filter((d) => d.status === "active");
+    expect(activeAfterCap.length).toBe(10);
+    expect(activeAfterCap.some((d) => d.id === "auto-queried")).toBe(true);
+    expect(activeAfterCap.some((d) => d.id === boostedTarget.id)).toBe(true);
+
+    // Scheduled compaction merge batch supersedes source entries and preserves summed useCount + helpfulCount
+    const mergeTargets = activeAfterCap.filter((d) => d.id !== "auto-queried").slice(0, 2);
+    const mergedRes = await lruStore.applyCompactedMergeBatchAsync(
+      { type: "project", id: "prj_lru" },
+      [
+        {
+          sourceIds: mergeTargets.map((m) => m.id),
+          title: "合并后的核心规范",
+          category: "decision",
+          content: "整合后的两条事实结论",
+          keywords: ["合并", "规范"],
+          importance: 0.9,
+        },
+      ],
+    );
+    expect(mergedRes).toEqual({ mergedGroups: 1, supersededCount: 2 });
+    for (const src of mergeTargets) {
+      expect(lruStore.getCatalogEntry(src.id)?.status).toBe("superseded");
+    }
+    const mergedEntry = lruStore
+      .getState()
+      .details.find((d) => d.title === "合并后的核心规范")!;
+    expect(mergedEntry.status).toBe("active");
+    expect(mergedEntry.supersedes).toEqual(mergeTargets.map((m) => m.id));
+    expect(mergedEntry.useCount).toBe(
+      mergeTargets.reduce((acc, item) => acc + item.useCount, 0),
+    );
+  });
+
+  it("enforces Codex review invariants: disabled-state GC block, optimistic merge version checks, validUntil/unhelpful inheritance, and same-tx decrypt+GC cleanup", async () => {
+    const home = createTempHome();
+    const store = new MemoryStore({ homeDir: home, hostId: "codex-rev-host" });
+
+    // 1. Optimistic version check rejects merge groups when ANY source item was edited or deleted concurrently,
+    //    and preserves unhelpfulCount + earliest validUntil when valid
+    const futureDeadlineA = new Date(Date.now() + 5 * 86_400_000).toISOString();
+    const futureDeadlineB = new Date(Date.now() + 8 * 86_400_000).toISOString();
+    store.update({
+      createDetail: {
+        title: "临时规范 A",
+        content: "原始正文 A",
+        category: "project",
+        scope: { type: "project", id: "prj_occ" },
+        validUntil: futureDeadlineA,
+      },
+    });
+    store.update({
+      createDetail: {
+        title: "临时规范 B",
+        content: "原始正文 B",
+        category: "project",
+        scope: { type: "project", id: "prj_occ" },
+        validUntil: futureDeadlineB,
+      },
+    });
+    store.update({
+      createDetail: {
+        title: "临时规范 C",
+        content: "原始正文 C",
+        category: "project",
+        scope: { type: "project", id: "prj_occ" },
+        validUntil: futureDeadlineB,
+      },
+    });
+
+    const initialDetails = store.getState().details;
+    const [itemA, itemB, itemC] = initialDetails;
+    expect(itemA && itemB && itemC).toBeTruthy();
+
+    store.update({ feedback: { id: itemA!.id, value: "unhelpful" } });
+    const refreshedA = store.getState().details.find((d) => d.id === itemA!.id)!;
+
+    const { createHash } = await import("node:crypto");
+    const digest = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+
+    const staleVersions = new Map([
+      [refreshedA.id, { updatedAt: refreshedA.updatedAt, contentDigest: digest(refreshedA.content) }],
+      [itemB!.id, { updatedAt: itemB!.updatedAt, contentDigest: digest(itemB!.content) }],
+      [itemC!.id, { updatedAt: itemC!.updatedAt, contentDigest: digest(itemC!.content) }],
+    ]);
+
+    // Simulate user deleting C while LLM is running -> 3-item merge group [A, B, C] MUST be rejected (not partially merged!)
+    store.update({ deleteDetailIds: [itemC!.id] });
+    const rejectedMissingSource = await store.applyCompactedMergeBatchAsync(
+      { type: "project", id: "prj_occ" },
+      [
+        {
+          sourceIds: [refreshedA.id, itemB!.id, itemC!.id],
+          title: "包含已删 C 的旧合并",
+          category: "project",
+          content: "包含了已被删除的 C 内容",
+          keywords: [],
+          importance: 0.8,
+        },
+      ],
+      { expectedVersions: staleVersions },
+    );
+    expect(rejectedMissingSource).toEqual({ mergedGroups: 0, supersededCount: 0 });
+
+    // Simulate user editing B while LLM is running -> [A, B] with stale version MUST be rejected!
+    store.update({ editDetail: { id: itemB!.id, content: "用户刚改过的新正文 B" } });
+    const rejectedEditedSource = await store.applyCompactedMergeBatchAsync(
+      { type: "project", id: "prj_occ" },
+      [
+        {
+          sourceIds: [refreshedA.id, itemB!.id],
+          title: "覆盖用户新编辑的旧合并",
+          category: "project",
+          content: "旧版 A+B",
+          keywords: [],
+          importance: 0.8,
+        },
+      ],
+      { expectedVersions: staleVersions },
+    );
+    expect(rejectedEditedSource).toEqual({ mergedGroups: 0, supersededCount: 0 });
+    expect(store.getDetail(itemB!.id)?.content).toBe("用户刚改过的新正文 B");
+
+    // Fresh versions succeed and preserve earliest validUntil + unhelpfulCount!
+    const latestB = store.getState().details.find((d) => d.id === itemB!.id)!;
+    const freshVersions = new Map([
+      [refreshedA.id, { updatedAt: refreshedA.updatedAt, contentDigest: digest(refreshedA.content) }],
+      [latestB.id, { updatedAt: latestB.updatedAt, contentDigest: digest(latestB.content) }],
+    ]);
+    const validMerge = await store.applyCompactedMergeBatchAsync(
+      { type: "project", id: "prj_occ" },
+      [
+        {
+          sourceIds: [refreshedA.id, latestB.id],
+          title: "最新合并规范 AB",
+          category: "project",
+          content: "最新 A + 用户改后的 B",
+          keywords: [],
+          importance: 0.85,
+        },
+      ],
+      { expectedVersions: freshVersions },
+    );
+    expect(validMerge).toEqual({ mergedGroups: 1, supersededCount: 2 });
+    const mergedAB = store.getState().details.find((d) => d.title === "最新合并规范 AB")!;
+    expect(mergedAB.validUntil).toBe(futureDeadlineA);
+    expect(mergedAB.unhelpfulCount).toBe(1);
+
+    // 2. Global disable (`enabled: false`) blocks `consolidate` & physical GC with zero catalog mutation!
+    store.update({ settings: { enabled: false, inactiveGraceDays: 0 } });
+    const catalogBeforeDisabledGc = readFileSync(path.join(store.rootPath, "catalog.json"), "utf8");
+    const disabledGc = await store.consolidateAsync();
+    expect(disabledGc).toEqual({ expiredCount: 0, evictedCount: 0, purgedCount: 0 });
+    expect(readFileSync(path.join(store.rootPath, "catalog.json"), "utf8")).toBe(
+      catalogBeforeDisabledGc,
+    );
+
+    // 3. Same-transaction `encryptAtRest: false` + `consolidate: true` (`inactiveGraceDays: 0`) leaves ZERO orphan files for purged entries!
+    const encGcHome = createTempHome();
+    const encGcStore = new MemoryStore({ homeDir: encGcHome });
+    encGcStore.update({
+      settings: { encryptAtRest: true, inactiveGraceDays: 0 },
+      createDetail: {
+        title: "待清理密文历史",
+        content: "PURGED_DURING_DECRYPT_SECRET",
+        scope: { type: "global" },
+      },
+    });
+    const toExpireId = encGcStore.getState().details[0]!.id;
+    encGcStore.update({ editDetail: { id: toExpireId, status: "expired" } });
+
+    const afterDecryptAndGc = encGcStore.update({
+      settings: { encryptAtRest: false },
+      consolidate: true,
+    });
+    expect(afterDecryptAndGc.details.length).toBe(0);
+    const remainingFiles = existsSync(path.join(encGcStore.rootPath, "details"))
+      ? (await import("node:fs")).readdirSync(path.join(encGcStore.rootPath, "details"))
+      : [];
+    expect(remainingFiles).toEqual([]);
+
+    // 4. >200 freshly expired entries strictly respect `inactiveGraceDays: 30` (zero premature Day-0 deletion),
+    //    and once past grace period, `purgedSyncTombstones` prevents old sync snapshots from resurrecting GC'd items!
+    const graceHome = createTempHome();
+    const graceStore = new MemoryStore({ homeDir: graceHome, hostId: "grace-host" });
+    graceStore.update({ settings: { inactiveGraceDays: 30, retentionDays: 0 } });
+    const nowIsoStr = new Date().toISOString();
+    graceStore.importPlaintext(
+      {
+        version: 2,
+        exportedAt: nowIsoStr,
+        hostId: "grace-host",
+        summary: "",
+        policies: [],
+        scopePolicies: [],
+        details: Array.from({ length: 205 }, (_v, idx) => ({
+          id: `exp-item-${idx + 1}`,
+          title: `过期项 ${idx + 1}`,
+          category: "fact" as const,
+          keywords: [],
+          content: `待宽限保留正文 ${idx + 1}`,
+          confidence: 0.8,
+          sourceAgentIds: ["agent-1"],
+          createdAt: nowIsoStr,
+          updatedAt: nowIsoStr,
+          lastAccessedAt: null,
+          scope: { type: "global" as const },
+          origin: "automatic" as const,
+          status: "expired" as const,
+          importance: 0.4,
+          sourceRefs: [],
+          validFrom: nowIsoStr,
+          validUntil: null,
+          supersedes: [],
+          useCount: 0,
+          helpfulCount: 0,
+          unhelpfulCount: 0,
+          lastUsedAt: null,
+          sensitive: false,
+          encrypted: false,
+          syncOrigin: { hostId: "grace-host", memoryId: `exp-item-${idx + 1}` },
+        })),
+      },
+      "replace",
+    );
+
+    const preGcSnapshot = graceStore.getSyncSnapshot();
+    expect(preGcSnapshot.details.length).toBe(205);
+
+    const dayZeroGc = await graceStore.consolidateAsync();
+    expect(dayZeroGc.purgedCount).toBe(0);
+    expect(graceStore.getState().details.length).toBe(205);
+
+    const day35Gc = await graceStore.consolidateAsync(Date.now() + 35 * 86_400_000);
+    expect(day35Gc.purgedCount).toBe(205);
+    expect(graceStore.getState().details.length).toBe(0);
+
+    // Merging the stale pre-GC snapshot MUST NOT resurrect any of the 205 purged items!
+    const afterStaleSync = graceStore.mergeSyncSnapshot(preGcSnapshot);
+    expect(afterStaleSync.details.length).toBe(0);
+  });
 });

@@ -174,7 +174,10 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
     mutationFn: () => consolidateMemories({}),
     onSuccess: (res) => {
       invalidateAll();
-      toast.show(`整理完成，过期 ${res.expiredCount} 条`, { variant: "info" });
+      toast.show(
+        `整理完成：闲置过期 ${res.expiredCount} 条 · LRU 淘汰 ${res.evictedCount} 条 · 物理清理 ${res.purgedCount} 条`,
+        { variant: "info" },
+      );
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -229,7 +232,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
             onPress={() => setShowSummaryEditor((v) => !v)}
           />
           <ActionButton
-            label="整理过期"
+            label="LRU 整理清理"
             icon="RefreshCw"
             disabled={consolidateMutation.isPending}
             theme={theme}

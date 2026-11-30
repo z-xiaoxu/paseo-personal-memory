@@ -36,9 +36,11 @@ import {
 } from "../../shared/memory-types";
 import { MemoryContentCipher } from "./crypto";
 import {
+  computeMemoryRetentionScore,
   DEFAULT_MEMORY_SETTINGS,
   effectiveMemoryStatus,
   isMemoryScopeVisible,
+  memoryLastActiveMs,
   memoryScopeKey,
   normalizeMemoryScope,
   normalizeMemorySettings,
@@ -56,7 +58,11 @@ import {
   withStoreLockSync,
   writePrivateFileAtomicSync,
 } from "./private-files";
-import { upsertConversationPolicies, upsertScopePolicies } from "./policy";
+import {
+  resolveScopePolicies,
+  upsertConversationPolicies,
+  upsertScopePolicies,
+} from "./policy";
 import {
   incomingMemoryVersionWins,
   memorySyncOriginKey,
@@ -108,6 +114,8 @@ const CatalogSchema = z
     lastExtractedAt: z.string().nullable().default(null),
     lastExtractionError: z.string().nullable().default(null),
     lastConsolidatedAt: z.string().nullable().default(null),
+    scheduleLastRunAt: z.record(z.string(), z.string()).optional(),
+    purgedSyncTombstones: z.record(z.string(), z.string()).optional(),
   })
   .superRefine((cat, ctx) => {
     const seenIds = new Set<string>();
@@ -168,6 +176,18 @@ export interface ExtractedMemoryInput {
   sensitive?: boolean;
   sourceAgentId: string;
   sourceRef?: MemorySourceRef;
+}
+
+export interface ExpectedCompactionSourceVersion {
+  updatedAt: string;
+  contentDigest: string;
+}
+
+export interface CompactionMergeBatchOptions {
+  sourceAgentId?: string;
+  expectedVersions?: ReadonlyMap<string, ExpectedCompactionSourceVersion>;
+  preCommitCheck?: () => boolean;
+  signal?: AbortSignal;
 }
 
 export interface UpsertExtractedMemoryOutcome {
@@ -768,25 +788,79 @@ export class MemoryStore {
     if (ids.length === 0) return;
     withStoreLockSync(this.rootPath, () => {
       this.reloadFromDiskForWrite();
-      this.recordUsageUnlocked(agentId, ids);
-      this.saveCatalog();
+      if (!this.catalog.settings.enabled) return;
+      this.runAtomicStoreTransaction(() => {
+        if (this.recordUsageUnlocked(agentId, ids) > 0) {
+          this.saveCatalog();
+        }
+      });
     });
   }
 
-  private recordUsageUnlocked(agentId: string, ids: readonly string[]): void {
+  async recordUsageAsync(agentId: string, memoryIds: readonly string[]): Promise<void> {
+    const ids = uniqueStrings(memoryIds);
+    if (ids.length === 0) return;
+    await this.runWithLockAsync(() => {
+      this.recordUsageUnderActiveLock(agentId, ids);
+    });
+  }
+
+  recordUsageUnderActiveLock(agentId: string, memoryIds: readonly string[]): number {
+    const ids = uniqueStrings(memoryIds);
+    if (ids.length === 0 || !this.catalog.settings.enabled) return 0;
+    return this.runAtomicStoreTransaction(() => {
+      const touched = this.recordUsageUnlocked(agentId, ids);
+      if (touched > 0) {
+        this.saveCatalog();
+      }
+      return touched;
+    });
+  }
+
+  private recordUsageUnlocked(agentId: string, ids: readonly string[]): number {
     const ts = nowIso();
+    let touched = 0;
     for (const id of ids) {
       const entry = this.catalog.details.find((item) => item.id === id);
-      if (entry) {
+      if (entry && effectiveMemoryStatus(entry) === "active") {
         entry.useCount += 1;
         entry.lastUsedAt = ts;
         entry.lastAccessedAt = ts;
+        touched += 1;
       }
     }
-    this.catalog.recentUsages.unshift({ agentId, timestamp: ts, memoryIds: [...ids] });
-    if (this.catalog.recentUsages.length > MAX_RECENT_USAGES) {
-      this.catalog.recentUsages = this.catalog.recentUsages.slice(0, MAX_RECENT_USAGES);
+    if (touched > 0) {
+      this.catalog.recentUsages.unshift({ agentId, timestamp: ts, memoryIds: [...ids] });
+      if (this.catalog.recentUsages.length > MAX_RECENT_USAGES) {
+        this.catalog.recentUsages = this.catalog.recentUsages.slice(0, MAX_RECENT_USAGES);
+      }
     }
+    return touched;
+  }
+
+  async readScopedDetailAtomicallyAsync(input: {
+    id: string;
+    scopes: readonly MemoryScope[];
+    recordUsageForAgentId?: string;
+  }): Promise<MemoryDetail | null> {
+    if (!input.recordUsageForAgentId) {
+      return this.readScopedDetailAtomically({ id: input.id, scopes: input.scopes });
+    }
+    return this.runWithLockAsync(() => {
+      if (!this.catalog.settings.enabled || input.scopes.length === 0) {
+        return null;
+      }
+      const entry = this.catalog.details.find((item) => item.id === input.id);
+      if (!entry) return null;
+      if (effectiveMemoryStatus(entry) !== "active") return null;
+      if (!isMemoryScopeVisible(entry.scope, input.scopes)) return null;
+
+      const detail = this.materializeDetail(entry);
+      if (!detail) return null;
+      this.recordUsageUnlocked(input.recordUsageForAgentId!, [detail.id]);
+      this.saveCatalog();
+      return this.materializeDetail(entry);
+    });
   }
 
   /**
@@ -1224,15 +1298,410 @@ export class MemoryStore {
     });
   }
 
-  consolidate(now = Date.now()): { expiredCount: number } {
-    return withStoreLockSync(this.rootPath, () => {
-      this.reloadFromDiskForWrite();
-      return this.runAtomicStoreTransaction(() => {
-        const res = this.consolidateInternal(new Date(now).toISOString(), now);
+  getScheduleLastRunAt(): Record<string, string> {
+    this.ensureFreshReadOnly();
+    return { ...(this.catalog.scheduleLastRunAt ?? {}) };
+  }
+
+  async recordScheduleRunAsync(
+    scheduleId: string,
+    iso: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<void> {
+    const cleanId = scheduleId.trim();
+    if (!cleanId || options?.signal?.aborted) return;
+    this.ensureFreshReadOnly();
+    if (!this.catalog.settings.enabled) return;
+    try {
+      await this.runWithLockAsync(
+        () => {
+          if (options?.signal?.aborted) return;
+          this.reloadForWriteUnderActiveLock();
+          if (!this.catalog.settings.enabled) return;
+          this.runAtomicStoreTransaction(() => {
+            const nextMap = { ...(this.catalog.scheduleLastRunAt ?? {}), [cleanId]: iso };
+            const entries = Object.entries(nextMap);
+            this.catalog.scheduleLastRunAt =
+              entries.length > 64
+                ? Object.fromEntries(entries.slice(entries.length - 64))
+                : nextMap;
+            this.saveCatalog();
+          });
+        },
+        {
+          signal: options?.signal,
+          skipInitialReload: true,
+          preAcquireCheck: () => {
+            this.ensureFreshReadOnly();
+            if (!this.catalog.settings.enabled) {
+              throw new Error("__STORE_DISABLED__");
+            }
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === "__STORE_DISABLED__") {
+        return;
+      }
+      throw err;
+    }
+  }
+
+  consolidate(now = Date.now()): {
+    expiredCount: number;
+    evictedCount: number;
+    purgedCount: number;
+  } {
+    this.ensureFreshReadOnly();
+    if (!this.catalog.settings.enabled) {
+      return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+    }
+    try {
+      return withStoreLockSync(
+        this.rootPath,
+        () => {
+          this.reloadFromDiskForWrite();
+          if (!this.catalog.settings.enabled) {
+            return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+          }
+          return this.runAtomicStoreTransaction(() => {
+            const res = this.consolidateInternal(new Date(now).toISOString(), now);
+            this.saveCatalog();
+            return res;
+          });
+        },
+        {
+          preAcquireCheck: () => {
+            this.ensureFreshReadOnly();
+            if (!this.catalog.settings.enabled) {
+              throw new Error("__STORE_DISABLED__");
+            }
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === "__STORE_DISABLED__") {
+        return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+      }
+      throw err;
+    }
+  }
+
+  async consolidateAsync(
+    now = Date.now(),
+    options?: { signal?: AbortSignal },
+  ): Promise<{
+    expiredCount: number;
+    evictedCount: number;
+    purgedCount: number;
+  }> {
+    if (options?.signal?.aborted) {
+      return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+    }
+    this.ensureFreshReadOnly();
+    if (!this.catalog.settings.enabled) {
+      return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+    }
+    try {
+      return await this.runWithLockAsync(
+        () => {
+          if (options?.signal?.aborted) {
+            return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+          }
+          this.reloadForWriteUnderActiveLock();
+          if (!this.catalog.settings.enabled) {
+            return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+          }
+          return this.runAtomicStoreTransaction(() => {
+            const res = this.consolidateInternal(new Date(now).toISOString(), now);
+            this.saveCatalog();
+            return res;
+          });
+        },
+        {
+          signal: options?.signal,
+          skipInitialReload: true,
+          preAcquireCheck: () => {
+            this.ensureFreshReadOnly();
+            if (!this.catalog.settings.enabled) {
+              throw new Error("__STORE_DISABLED__");
+            }
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === "__STORE_DISABLED__") {
+        return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+      }
+      throw err;
+    }
+  }
+
+  private applyCompactedMergeBatchUnlocked(
+    scope: MemoryScope,
+    merges: ReadonlyArray<{
+      sourceIds: readonly string[];
+      title: string;
+      category: MemoryCategory;
+      content: string;
+      keywords: readonly string[];
+      importance: number;
+    }>,
+    options?: CompactionMergeBatchOptions,
+  ): { mergedGroups: number; supersededCount: number } {
+    if (
+      options?.signal?.aborted ||
+      !this.catalog.settings.enabled ||
+      (options?.preCommitCheck && !options.preCommitCheck())
+    ) {
+      return { mergedGroups: 0, supersededCount: 0 };
+    }
+    const checkNormalizedScope = normalizeMemoryScope(scope);
+    const scopeAllowedInLock =
+      resolveScopePolicies({
+        availableScopes: [checkNormalizedScope],
+        policies: this.catalog.scopePolicies,
+      }).scopes.length > 0;
+    if (!scopeAllowedInLock) {
+      return { mergedGroups: 0, supersededCount: 0 };
+    }
+
+    const sourceAgentId = options?.sourceAgentId ?? "scheduled-compactor";
+    return this.runAtomicStoreTransaction(() => {
+      const normalizedScope = normalizeMemoryScope(scope);
+      const targetScopeKey = memoryScopeKey(normalizedScope);
+      const ts = nowIso();
+      let mergedGroups = 0;
+      let supersededCount = 0;
+      let touchedGlobal = false;
+      const consumedIds = new Set<string>();
+
+      for (const group of merges) {
+        const cleanTitle = group.title.trim();
+        const cleanContent = group.content.trim();
+        if (!cleanTitle || !cleanContent) continue;
+
+        const requestedSourceIds = uniqueStrings(group.sourceIds);
+        if (
+          requestedSourceIds.length < 2 ||
+          requestedSourceIds.some((id) => consumedIds.has(id))
+        ) {
+          continue;
+        }
+
+        const sourceEntries: MemoryCatalogDetail[] = [];
+        let groupValid = true;
+        for (const id of requestedSourceIds) {
+          const entry = this.catalog.details.find((d) => d.id === id);
+          if (
+            !entry ||
+            effectiveMemoryStatus(entry) !== "active" ||
+            memoryScopeKey(entry.scope) !== targetScopeKey
+          ) {
+            groupValid = false;
+            break;
+          }
+          if (options?.expectedVersions) {
+            const expected = options.expectedVersions.get(id);
+            if (!expected || entry.updatedAt !== expected.updatedAt) {
+              groupValid = false;
+              break;
+            }
+            const currentBody = this.readDetailContent(entry.id) ?? "";
+            const currentDigest = createHash("sha256")
+              .update(currentBody, "utf8")
+              .digest("hex");
+            if (currentDigest !== expected.contentDigest) {
+              groupValid = false;
+              break;
+            }
+          }
+          sourceEntries.push(entry);
+        }
+        if (!groupValid || sourceEntries.length !== requestedSourceIds.length) {
+          continue;
+        }
+
+        // Preserve validUntil semantics: never mix temporary (`validUntil !== null`) and permanent (`validUntil === null`) entries!
+        const nonNullDeadlines = sourceEntries
+          .map((s) => s.validUntil)
+          .filter((v): v is string => typeof v === "string" && v.length > 0);
+        if (nonNullDeadlines.length > 0 && nonNullDeadlines.length !== sourceEntries.length) {
+          continue;
+        }
+        const mergedValidUntil =
+          nonNullDeadlines.length > 0
+            ? [...nonNullDeadlines].sort(
+                (a, b) => new Date(a).getTime() - new Date(b).getTime(),
+              )[0]!
+            : null;
+
+        let totalUseCount = 0;
+        let totalHelpful = 0;
+        let totalUnhelpful = 0;
+        let maxConfidence = 0.85;
+        let anyExplicit = false;
+        let lastUsedAtMax: string | null = null;
+        const allAgents: string[] = [];
+        const allRefs: MemorySourceRef[] = [];
+        const allKeywords: string[] = [...group.keywords];
+
+        for (const src of sourceEntries) {
+          src.status = "superseded";
+          src.updatedAt = ts;
+          consumedIds.add(src.id);
+          supersededCount += 1;
+          if (src.scope.type === "global") touchedGlobal = true;
+
+          totalUseCount += src.useCount;
+          totalHelpful += src.helpfulCount;
+          totalUnhelpful += src.unhelpfulCount;
+          maxConfidence = Math.max(maxConfidence, src.confidence);
+          if (src.origin === "explicit") anyExplicit = true;
+          if (src.lastUsedAt && (!lastUsedAtMax || src.lastUsedAt > lastUsedAtMax)) {
+            lastUsedAtMax = src.lastUsedAt;
+          }
+          allAgents.push(...src.sourceAgentIds);
+          allRefs.push(...src.sourceRefs);
+          allKeywords.push(...src.keywords);
+        }
+
+        const newId = this.generateNonCollidingId();
+        const mergedEntry: MemoryCatalogDetail = {
+          id: newId,
+          title: cleanTitle,
+          category: group.category,
+          keywords: uniqueStrings(allKeywords).slice(0, 12),
+          confidence: maxConfidence,
+          sourceAgentIds: uniqueStrings([...allAgents, sourceAgentId]),
+          createdAt: ts,
+          updatedAt: ts,
+          lastAccessedAt: lastUsedAtMax,
+          scope: normalizedScope,
+          origin: anyExplicit ? "explicit" : "automatic",
+          status: "active",
+          importance: Math.max(0, Math.min(1, group.importance)),
+          sourceRefs: uniqueSourceRefs([...allRefs, { agentId: sourceAgentId, timestamp: ts }]),
+          validFrom: ts,
+          validUntil: mergedValidUntil,
+          supersedes: sourceEntries.map((s) => s.id),
+          useCount: totalUseCount,
+          helpfulCount: totalHelpful,
+          unhelpfulCount: totalUnhelpful,
+          lastUsedAt: lastUsedAtMax,
+          sensitive: sourceEntries.some((s) => s.sensitive),
+          encrypted: this.catalog.settings.encryptAtRest,
+          syncOrigin: { hostId: this.catalog.hostId, memoryId: newId },
+        };
+        this.writeNewDetailContent(newId, cleanContent, this.catalog.settings.encryptAtRest);
+        this.catalog.details.push(mergedEntry);
+        if (normalizedScope.type === "global") touchedGlobal = true;
+        mergedGroups += 1;
+      }
+
+      if (mergedGroups > 0) {
+        if (touchedGlobal) {
+          this.refreshSummaryIndex();
+        }
         this.saveCatalog();
-        return res;
-      });
+      }
+      return { mergedGroups, supersededCount };
     });
+  }
+
+  applyCompactedMergeBatch(
+    scope: MemoryScope,
+    merges: ReadonlyArray<{
+      sourceIds: readonly string[];
+      title: string;
+      category: MemoryCategory;
+      content: string;
+      keywords: readonly string[];
+      importance: number;
+    }>,
+    sourceAgentIdOrOptions?: string | CompactionMergeBatchOptions,
+  ): { mergedGroups: number; supersededCount: number } {
+    this.ensureFreshReadOnly();
+    if (!this.catalog.settings.enabled) {
+      return { mergedGroups: 0, supersededCount: 0 };
+    }
+    const opts: CompactionMergeBatchOptions =
+      typeof sourceAgentIdOrOptions === "string"
+        ? { sourceAgentId: sourceAgentIdOrOptions }
+        : (sourceAgentIdOrOptions ?? {});
+    try {
+      return withStoreLockSync(
+        this.rootPath,
+        () => {
+          this.reloadFromDiskForWrite();
+          return this.applyCompactedMergeBatchUnlocked(scope, merges, opts);
+        },
+        {
+          preAcquireCheck: () => {
+            this.ensureFreshReadOnly();
+            if (!this.catalog.settings.enabled) {
+              throw new Error("__STORE_DISABLED__");
+            }
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === "__STORE_DISABLED__") {
+        return { mergedGroups: 0, supersededCount: 0 };
+      }
+      throw err;
+    }
+  }
+
+  async applyCompactedMergeBatchAsync(
+    scope: MemoryScope,
+    merges: ReadonlyArray<{
+      sourceIds: readonly string[];
+      title: string;
+      category: MemoryCategory;
+      content: string;
+      keywords: readonly string[];
+      importance: number;
+    }>,
+    sourceAgentIdOrOptions?: string | CompactionMergeBatchOptions,
+  ): Promise<{ mergedGroups: number; supersededCount: number }> {
+    const opts: CompactionMergeBatchOptions =
+      typeof sourceAgentIdOrOptions === "string"
+        ? { sourceAgentId: sourceAgentIdOrOptions }
+        : (sourceAgentIdOrOptions ?? {});
+    if (opts.signal?.aborted) {
+      return { mergedGroups: 0, supersededCount: 0 };
+    }
+    this.ensureFreshReadOnly();
+    if (!this.catalog.settings.enabled) {
+      return { mergedGroups: 0, supersededCount: 0 };
+    }
+    try {
+      return await this.runWithLockAsync(
+        () => {
+          if (opts.signal?.aborted) {
+            return { mergedGroups: 0, supersededCount: 0 };
+          }
+          this.reloadForWriteUnderActiveLock();
+          return this.applyCompactedMergeBatchUnlocked(scope, merges, opts);
+        },
+        {
+          signal: opts.signal,
+          skipInitialReload: true,
+          preAcquireCheck: () => {
+            this.ensureFreshReadOnly();
+            if (!this.catalog.settings.enabled) {
+              throw new Error("__STORE_DISABLED__");
+            }
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === "__STORE_DISABLED__") {
+        return { mergedGroups: 0, supersededCount: 0 };
+      }
+      throw err;
+    }
   }
 
   exportPlaintext(): MemoryExportPayload {
@@ -1480,6 +1949,13 @@ export class MemoryStore {
         );
 
         if (existingIndex === undefined) {
+          const tombstoneAt = this.catalog.purgedSyncTombstones?.[originKey];
+          if (tombstoneAt && incoming.updatedAt <= tombstoneAt) {
+            continue;
+          }
+          if (tombstoneAt && this.catalog.purgedSyncTombstones) {
+            delete this.catalog.purgedSyncTombstones[originKey];
+          }
           const localId = mergeIdRemap.get(incoming.id) ?? incoming.id;
           const nextEntry: MemoryCatalogDetail = {
             id: localId,
@@ -1613,10 +2089,24 @@ export class MemoryStore {
     }
   }
 
-  private consolidateInternal(ts: string, nowMs = Date.now()): { expiredCount: number } {
-    const retentionDays = this.catalog.settings.retentionDays;
-    let expiredCount = 0;
+  private consolidateInternal(
+    ts: string,
+    nowMs = Date.now(),
+  ): { expiredCount: number; evictedCount: number; purgedCount: number } {
+    const settings = normalizeMemorySettings(this.catalog.settings);
+    if (!settings.enabled) {
+      return { expiredCount: 0, evictedCount: 0, purgedCount: 0 };
+    }
+    const retentionDays = settings.retentionDays;
+    const maxActiveMemories = settings.maxActiveMemories;
+    const inactiveGraceDays = settings.inactiveGraceDays;
 
+    let expiredCount = 0;
+    let evictedCount = 0;
+    let purgedCount = 0;
+    let touchedGlobal = false;
+
+    // 1. Idle TTL & explicit validUntil expiration (using max(updatedAt, lastUsedAt, lastAccessedAt) so queried memories stay alive!)
     for (const entry of this.catalog.details) {
       if (entry.status !== "active") continue;
       if (entry.validUntil) {
@@ -1625,22 +2115,124 @@ export class MemoryStore {
           entry.status = "expired";
           entry.updatedAt = ts;
           expiredCount += 1;
+          if (entry.scope.type === "global") touchedGlobal = true;
           continue;
         }
       }
       if (retentionDays > 0 && entry.origin === "automatic") {
-        const updatedMs = new Date(entry.updatedAt).getTime();
-        if (Number.isFinite(updatedMs) && nowMs - updatedMs >= retentionDays * 86_400_000) {
+        const lastActiveMs = memoryLastActiveMs(entry);
+        if (lastActiveMs > 0 && nowMs - lastActiveMs >= retentionDays * 86_400_000) {
           entry.status = "expired";
           entry.updatedAt = ts;
           expiredCount += 1;
+          if (entry.scope.type === "global") touchedGlobal = true;
         }
       }
     }
 
+    // 2. Multi-dimensional Weighted-LRU capacity eviction when active memories exceed `maxActiveMemories`
+    const activeEntries = this.catalog.details.filter((entry) => entry.status === "active");
+    if (activeEntries.length > maxActiveMemories) {
+      const excess = activeEntries.length - maxActiveMemories;
+      const scored = activeEntries.map((entry) => ({
+        entry,
+        score: computeMemoryRetentionScore(entry, nowMs),
+        lastActive: memoryLastActiveMs(entry),
+      }));
+      scored.sort((a, b) => a.score - b.score || a.lastActive - b.lastActive);
+      for (let i = 0; i < excess && i < scored.length; i += 1) {
+        const victim = scored[i]!.entry;
+        victim.status = "expired";
+        victim.updatedAt = ts;
+        evictedCount += 1;
+        if (victim.scope.type === "global") touchedGlobal = true;
+      }
+    }
+
+    // 3. Physical Disk Garbage Collection: strictly honor `inactiveGraceDays` (never bypass a configured >0 grace period!)
+    const inactiveEntries = this.catalog.details
+      .filter((entry) => entry.status !== "active")
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+    const purgeIds = new Set<string>();
+    for (let idx = 0; idx < inactiveEntries.length; idx += 1) {
+      const entry = inactiveEntries[idx]!;
+      const updatedMs = new Date(entry.updatedAt).getTime();
+      const ageMs = Number.isFinite(updatedMs) ? nowMs - updatedMs : Infinity;
+      const pastGrace =
+        inactiveGraceDays === 0 ? true : ageMs >= inactiveGraceDays * 86_400_000;
+      if (pastGrace) {
+        purgeIds.add(entry.id);
+      }
+    }
+
+    if (purgeIds.size > 0) {
+      const remaining: MemoryCatalogDetail[] = [];
+      const purgedEntries: MemoryCatalogDetail[] = [];
+      const nextTombstones: Record<string, string> = {
+        ...(this.catalog.purgedSyncTombstones ?? {}),
+      };
+      for (const entry of this.catalog.details) {
+        if (purgeIds.has(entry.id)) {
+          if (entry.scope.type === "global") touchedGlobal = true;
+          purgedEntries.push(entry);
+          const origin = entry.syncOrigin ?? {
+            hostId: this.catalog.hostId,
+            memoryId: entry.id,
+          };
+          const originKey = memorySyncOriginKey(origin);
+          const cutoffIso = entry.updatedAt > ts ? entry.updatedAt : ts;
+          const prevTomb = nextTombstones[originKey];
+          if (!prevTomb || cutoffIso > prevTomb) {
+            nextTombstones[originKey] = cutoffIso;
+          }
+        } else {
+          remaining.push(entry);
+        }
+      }
+      this.catalog.purgedSyncTombstones = nextTombstones;
+      const stillReferencedLower = new Set(
+        remaining.map((entry) => this.effectiveDiskPathForEntry(entry).toLowerCase()),
+      );
+      let cancelledDeferredWrite = false;
+      for (const entry of purgedEntries) {
+        const stagedWrite = this.pendingDetailWritesInTx.get(entry.id);
+        if (stagedWrite) {
+          this.pendingDetailWritesInTx.delete(entry.id);
+          if (this.activeTx) {
+            const stagedLower = stagedWrite.path.toLowerCase();
+            this.activeTx.postCommitDetailWrites =
+              this.activeTx.postCommitDetailWrites.filter(
+                (w) => w.targetPath.toLowerCase() !== stagedLower,
+              );
+            this.activeTx.createdPaths = this.activeTx.createdPaths.filter(
+              (p) => p.toLowerCase() !== stagedLower,
+            );
+            cancelledDeferredWrite = true;
+          }
+        }
+        for (const candidatePath of [
+          this.entryPrimaryPath(entry),
+          this.defaultDetailPath(entry.id),
+          this.legacyDetailPath(entry.id),
+        ]) {
+          if (!stillReferencedLower.has(candidatePath.toLowerCase())) {
+            this.schedulePostCommitDelete(candidatePath);
+          }
+        }
+      }
+      if (cancelledDeferredWrite) {
+        this.flushTxJournal();
+      }
+      this.catalog.details = remaining;
+      purgedCount = purgedEntries.length;
+    }
+
     this.catalog.lastConsolidatedAt = ts;
-    if (expiredCount > 0) this.refreshSummaryIndex();
-    return { expiredCount };
+    if (expiredCount > 0 || evictedCount > 0 || purgedCount > 0 || touchedGlobal) {
+      this.refreshSummaryIndex();
+    }
+    return { expiredCount, evictedCount, purgedCount };
   }
 
   private findExistingIndex(

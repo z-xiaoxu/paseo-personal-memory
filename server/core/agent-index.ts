@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
 import path from "node:path";
 import type { MemoryScope, MemoryState } from "../../shared/memory-types";
 import {
@@ -93,6 +94,37 @@ export class MemoryAgentIndex {
     if (firstError !== null) {
       throw firstError;
     }
+  }
+
+  /**
+   * Garbage-collects orphan `agent-indexes/*.md` files from closed/historical agent sessions
+   * that are not in `activeKeepPaths` and have not been updated within `maxAgeMs`.
+   */
+  pruneStaleIndexes(
+    activeKeepPaths: ReadonlySet<string>,
+    maxAgeMs = 7 * 86_400_000,
+    nowMs = Date.now(),
+  ): number {
+    const keepLower = new Set(Array.from(activeKeepPaths, (p) => p.toLowerCase()));
+    const indexFilePattern = /^[a-z0-9._-]+--[0-9a-f]{16}\.md$/;
+    let pruned = 0;
+    for (const filePath of listPrivateSubdirFilesSync(this.canonicalRoot, this.indexDir)) {
+      const base = path.basename(filePath);
+      if (!indexFilePattern.test(base)) continue;
+      if (keepLower.has(filePath.toLowerCase())) continue;
+      try {
+        const st = lstatSync(filePath);
+        if (st.isFile() && nowMs - st.mtimeMs >= maxAgeMs) {
+          removePrivateFileSync(this.canonicalRoot, filePath);
+          pruned += 1;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
+    }
+    return pruned;
   }
 
   systemPromptForAgent(

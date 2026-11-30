@@ -172,6 +172,85 @@ function resolveStrictRequestedScope(
   return { type: "global" };
 }
 
+async function recordLiveVerifiedToolAccess(options: {
+  agent: PluginHookAgent;
+  paseo: AgentToolContext["paseo"];
+  projectResolver: WorkspaceProjectResolver;
+  service: MemoryService;
+  signal: AbortSignal;
+  memoryIds: readonly string[];
+}): Promise<void> {
+  const { agent, paseo, projectResolver, service, signal, memoryIds } = options;
+  if (memoryIds.length === 0 || signal.aborted) return;
+
+  await service.enqueueWrite(async () => {
+    assertNotAborted(signal);
+    const queuedCtx = await resolveAgentContextFromToolCall(agent, paseo, projectResolver, {
+      verifyLiveHostMetadata: true,
+    });
+    assertNotAborted(signal);
+    const queuedState = service.getState();
+    const queuedResolved = service.resolveAgentContext(queuedCtx, queuedState);
+    if (!queuedState.settings.enabled || queuedResolved.mode !== "on") {
+      service.syncAgentModeFromMetadata(queuedCtx.agentId, queuedCtx.modeOverride, {
+        touchDiskIndexes: false,
+      });
+      return;
+    }
+
+    const verifyWritableBeforeLock = async () => {
+      assertNotAborted(signal);
+      const checkCtx = await resolveAgentContextFromToolCall(agent, paseo, projectResolver, {
+        verifyLiveHostMetadata: true,
+      });
+      assertNotAborted(signal);
+      const checkState = service.getState();
+      const checkResolved = service.resolveAgentContext(checkCtx, checkState);
+      if (!checkState.settings.enabled || checkResolved.mode !== "on") {
+        service.syncAgentModeFromMetadata(checkCtx.agentId, checkCtx.modeOverride, {
+          touchDiskIndexes: false,
+        });
+        throw new Error("__SKIP_USAGE_NOT_WRITABLE__");
+      }
+    };
+
+    try {
+      await service.store.runWithLockAsync(
+        async () => {
+          assertNotAborted(signal);
+          const liveCtx = await resolveAgentContextFromToolCall(agent, paseo, projectResolver, {
+            verifyLiveHostMetadata: true,
+          });
+          assertNotAborted(signal);
+          const preState = service.getState();
+          const preResolved = service.resolveAgentContext(liveCtx, preState);
+          if (!preState.settings.enabled || preResolved.mode !== "on") {
+            service.syncAgentModeFromMetadata(liveCtx.agentId, liveCtx.modeOverride, {
+              touchDiskIndexes: false,
+            });
+            return;
+          }
+          service.store.reloadForWriteUnderActiveLock();
+          service.syncAgentModeFromMetadata(liveCtx.agentId, liveCtx.modeOverride, {
+            touchDiskIndexes: false,
+          });
+          service.recordQueryAccessUnderActiveLock(liveCtx, memoryIds);
+        },
+        {
+          signal,
+          skipInitialReload: true,
+          preAcquireCheck: verifyWritableBeforeLock,
+        },
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === "__SKIP_USAGE_NOT_WRITABLE__") {
+        return;
+      }
+      throw err;
+    }
+  });
+}
+
 export function createMemoryAgentTools(
   service: MemoryService,
   projectResolver: WorkspaceProjectResolver,
@@ -240,13 +319,65 @@ export function createMemoryAgentTools(
           };
         }
 
-        const lines = items.map(
+        let finalItems = items;
+        // Record query-dimension access ONLY when session remains in writable `on` mode; `read-only` performs zero disk/lock writes!
+        if (resolved.mode === "on") {
+          await recordLiveVerifiedToolAccess({
+            agent,
+            paseo,
+            projectResolver,
+            service,
+            signal,
+            memoryIds: items.slice(0, 3).map((item) => item.id),
+          }).catch(() => undefined);
+
+          assertNotAborted(signal);
+          const postCtx = await resolveAgentContextFromToolCall(agent, paseo, projectResolver, {
+            verifyLiveHostMetadata: true,
+          });
+          assertNotAborted(signal);
+          service.syncAgentModeFromMetadata(postCtx.agentId, postCtx.modeOverride, {
+            touchDiskIndexes: false,
+          });
+          const postState = service.getState();
+          const postResolved = service.resolveAgentContext(postCtx, postState);
+          if (!postState.settings.enabled || postResolved.mode === "off") {
+            return {
+              isError: true,
+              text: "Shared memory is currently disabled for this session.",
+            };
+          }
+          const refreshedMatches = service.search(query, postCtx, {
+            limit: limit ?? 5,
+            scopeType,
+          });
+          finalItems = refreshedMatches.map((m) => ({
+            id: m.detail.id,
+            title: m.detail.title,
+            category: m.detail.category,
+            scope: describeMemoryScope(m.detail.scope),
+            score: Number(m.score.toFixed(3)),
+            reasons: m.reasons,
+            sourceAgents: m.detail.sourceAgentIds,
+            updatedAt: m.detail.updatedAt,
+            snippet: m.detail.content.slice(0, 220),
+          }));
+          if (finalItems.length === 0) {
+            return {
+              text: `No matching memories found for "${query}".`,
+              structuredContent: { items: [] },
+            };
+          }
+        }
+        assertNotAborted(signal);
+
+        const lines = finalItems.map(
           (item, idx) =>
             `${idx + 1}. [${item.id}] (${item.scope} · ${item.category}) ${item.title}\n   ${item.snippet}`,
         );
         return {
           text: lines.join("\n"),
-          structuredContent: { items },
+          structuredContent: { items: finalItems },
         };
       } catch (err) {
         return {
@@ -276,17 +407,47 @@ export function createMemoryAgentTools(
           verifyLiveHostMetadata: true,
         });
         assertNotAborted(signal);
-        // Pure lock-free, zero-write read in all modes!
+        // Sync in-memory mode map without writing/deleting index files on disk!
         service.syncAgentModeFromMetadata(ctx.agentId, ctx.modeOverride, {
           touchDiskIndexes: false,
         });
-        const detail = service.readDetail(id, ctx);
+        const preState = service.getState();
+        const resolved = service.resolveAgentContext(ctx, preState);
+        let detail = service.readDetail(id, ctx);
         if (!detail) {
           return {
             isError: true,
             text: `Memory "${id}" is unavailable (disabled, out of scope, inactive, or not found).`,
           };
         }
+        // Record read-dimension access ONLY when session remains in writable `on` mode; `read-only` performs zero disk/lock writes!
+        if (resolved.mode === "on" && detail.id !== SUMMARY_MEMORY_ID) {
+          await recordLiveVerifiedToolAccess({
+            agent,
+            paseo,
+            projectResolver,
+            service,
+            signal,
+            memoryIds: [detail.id],
+          }).catch(() => undefined);
+
+          assertNotAborted(signal);
+          const postCtx = await resolveAgentContextFromToolCall(agent, paseo, projectResolver, {
+            verifyLiveHostMetadata: true,
+          });
+          assertNotAborted(signal);
+          service.syncAgentModeFromMetadata(postCtx.agentId, postCtx.modeOverride, {
+            touchDiskIndexes: false,
+          });
+          detail = service.readDetail(id, postCtx);
+          if (!detail) {
+            return {
+              isError: true,
+              text: `Memory "${id}" is unavailable (disabled, out of scope, inactive, or not found).`,
+            };
+          }
+        }
+        assertNotAborted(signal);
         return {
           text: `# ${detail.title}\n\n- id: ${detail.id}\n- scope: ${describeMemoryScope(detail.scope)}\n- category: ${detail.category}\n- source_agents: ${detail.sourceAgentIds.join(", ")}\n- updated_at: ${detail.updatedAt}\n\n${detail.content}`,
           structuredContent: {

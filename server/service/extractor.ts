@@ -1,6 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import type { PaseoApi } from "@getpaseo/client";
+import { z } from "zod";
 import {
   ExtractedMemoryResponseSchema,
   type ExtractedMemoryItem,
@@ -21,6 +22,7 @@ import {
 export interface TurnExtractionRuntimeContext {
   paseo?: PaseoApi;
   sourceProvider?: string;
+  sourceModel?: string;
   sourceCwd?: string;
 }
 
@@ -372,119 +374,288 @@ export async function testOpenAICompatibleConnection(options: {
   }
 }
 
-export class PaseoAgentMemoryExtractor implements MemoryExtractor {
-  private readonly fallback = new HeuristicMemoryExtractor();
-  private readonly timeoutMs: number;
+/**
+ * Resolves a `(provider, model)` pair into Paseo's required `"provider/model"` string format.
+ * Supports `provider === "auto"` (picks first available enabled host provider) and `model === ""` (picks provider's default model).
+ */
+export async function resolvePaseoProviderSlashModel(options: {
+  paseo: PaseoApi;
+  provider?: string;
+  model?: string;
+}): Promise<string> {
+  const { paseo } = options;
+  const rawProvider = options.provider?.trim() ?? "";
+  const rawModel = options.model?.trim() ?? "";
 
-  constructor(options?: { timeoutMs?: number }) {
-    this.timeoutMs = options?.timeoutMs ?? 45_000;
+  if (rawProvider.includes("/") && !rawModel) {
+    return rawProvider;
   }
 
-  async extract(input: TurnExtractionInput, signal?: AbortSignal): Promise<ExtractedMemoryItem[]> {
-    if (signal?.aborted) {
-      throw new Error("Extractor request aborted.");
-    }
+  type SnapshotModelItem = {
+    id: string;
+    isDefault?: boolean;
+    isSelectable?: boolean;
+  };
+  type SnapshotProviderEntry = {
+    provider?: string;
+    id?: string;
+    enabled?: boolean;
+    available?: boolean;
+    status?: string;
+    models?: SnapshotModelItem[];
+  };
 
-    const promptText = input.prompt.trim();
-    const answerText = input.answer.trim();
-    // Skip spawning a background agent on trivial chitchat turns (e.g. "ok", "继续", "谢谢")!
-    if (
-      promptText.length < 6 &&
-      answerText.length < 80 &&
-      !isExplicitMemoryRequest(promptText)
-    ) {
-      return [];
-    }
-
-    const paseo = input.runtimeContext?.paseo;
-    const sourceProvider = input.runtimeContext?.sourceProvider?.trim();
-    const sourceCwd = input.runtimeContext?.sourceCwd?.trim();
-    if (
-      typeof paseo?.agents?.create !== "function" ||
-      !sourceProvider ||
-      !sourceCwd
-    ) {
-      return this.fallback.extract(input);
-    }
-
-    const handle = await paseo.agents.create({
-      config: {
-        provider: sourceProvider,
-        systemPrompt: [
-          buildExtractionSystemPrompt(),
-          "6. CRITICAL: Do NOT call any tools, do NOT run shell commands, and do NOT read or modify files. Return ONLY the raw JSON object.",
-        ].join("\n"),
-      },
-      cwd: sourceCwd,
-      title: "Personal Memory Organizer",
-      prompt: buildExtractionUserPrompt(input),
-      background: true,
-      autoArchive: true,
-      labels: {
-        [MEMORY_EXTRACTOR_AGENT_LABEL]: "true",
-      },
-      metadata: {
-        [MEMORY_MODE_METADATA_KEY]: "off",
-      },
-    });
-
-    const onAbort = () => {
-      void handle.archive().catch(() => undefined);
+  let snapshotEntries: SnapshotProviderEntry[] = [];
+  if (typeof paseo.providers?.snapshot === "function") {
+    const snap = (await paseo.providers.snapshot()) as {
+      entries?: SnapshotProviderEntry[];
+      providers?: SnapshotProviderEntry[];
     };
-    signal?.addEventListener("abort", onAbort, { once: true });
+    snapshotEntries = snap.entries ?? snap.providers ?? [];
+  }
 
-    try {
-      if (signal?.aborted) {
-        throw new Error("Extractor request aborted.");
-      }
+  let providerId = rawProvider && rawProvider !== "auto" ? rawProvider : "";
+  if (!providerId && snapshotEntries.length > 0) {
+    const ready =
+      snapshotEntries.find(
+        (p) =>
+          p.enabled !== false &&
+          (p.status === "ready" || p.status === "available" || p.available === true),
+      ) ?? snapshotEntries.find((p) => p.enabled !== false);
+    providerId = (ready?.provider ?? ready?.id ?? "").trim();
+  }
+  if (!providerId && typeof paseo.providers?.listAvailable === "function") {
+    const avail = (await paseo.providers.listAvailable()) as {
+      providers?: SnapshotProviderEntry[];
+    };
+    const list = avail.providers ?? [];
+    const picked =
+      list.find(
+        (p) =>
+          p.available === true ||
+          (p.enabled !== false && (p.status === "available" || p.status === "ready")),
+      ) ?? list[0];
+    providerId = (picked?.provider ?? picked?.id ?? "").trim();
+  }
+  if (!providerId) {
+    throw new Error("No available Paseo agent provider found on host.");
+  }
 
-      const waitPromise = handle.waitForFinish(this.timeoutMs);
-      const result = signal
-        ? await Promise.race([
-            waitPromise,
-            new Promise<never>((_resolve, reject) => {
-              const handleAbort = () => reject(new Error("Extractor request aborted."));
-              if (signal.aborted) {
-                handleAbort();
-                return;
-              }
-              signal.addEventListener("abort", handleAbort, { once: true });
-            }),
-          ])
-        : await waitPromise;
+  if (rawModel) {
+    return `${providerId}/${rawModel}`;
+  }
 
-      if (signal?.aborted) {
-        throw new Error("Extractor request aborted.");
-      }
-      if (result.status !== "idle") {
-        throw new Error(
-          result.error || `Background memory organizer ended with status "${result.status}".`,
-        );
-      }
-
-      let rawText = result.lastMessage?.trim() ?? "";
-      if (!rawText && typeof handle.timeline?.refetch === "function") {
-        const page = await handle.timeline.refetch({
-          direction: "tail",
-          limit: 10,
-          wholeTurns: true,
-        });
-        const assistantTexts = page.entries
-          .map((e) => e.item)
-          .filter((item): item is { type: "assistant_message"; text: string } => item.type === "assistant_message")
-          .map((item) => item.text.trim())
-          .filter(Boolean);
-        rawText = assistantTexts.join("\n").trim();
-      }
-      if (!rawText) {
-        return [];
-      }
-      const parsed = ExtractedMemoryResponseSchema.parse(parseJsonFromModelText(rawText));
-      return parsed.memories;
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-      await handle.archive().catch(() => undefined);
+  if (typeof paseo.providers?.listModels === "function") {
+    const listed = (await paseo.providers.listModels(providerId)) as {
+      models?: SnapshotModelItem[];
+    };
+    const models = listed.models ?? [];
+    const chosen =
+      models.find((m) => m.isDefault && m.isSelectable !== false) ??
+      models.find((m) => m.isSelectable !== false) ??
+      models[0];
+    if (chosen?.id) {
+      return `${providerId}/${chosen.id}`;
     }
+  }
+
+  const snapEntry = snapshotEntries.find((p) => (p.provider ?? p.id) === providerId);
+  if (snapEntry?.models && snapEntry.models.length > 0) {
+    const chosen =
+      snapEntry.models.find((m) => m.isDefault && m.isSelectable !== false) ??
+      snapEntry.models.find((m) => m.isSelectable !== false) ??
+      snapEntry.models[0];
+    if (chosen?.id) {
+      return `${providerId}/${chosen.id}`;
+    }
+  }
+
+  throw new Error(
+    `Could not determine a model for Paseo provider "${providerId}". Select an explicit model in plugin settings.`,
+  );
+}
+
+const CompactionResponseSchema = z.object({
+  merges: z
+    .array(
+      z.object({
+        sourceIds: z.array(z.string().trim().min(1)).min(2).max(10),
+        title: z.string().trim().min(1).max(120),
+        category: z.enum(["preference", "fact", "procedure", "decision", "project", "other"]),
+        content: z.string().trim().min(1).max(6000),
+        keywords: z.array(z.string().trim().min(1)).max(12).default([]),
+        importance: z.number().min(0).max(1).default(0.8),
+      }),
+    )
+    .max(10)
+    .default([]),
+});
+
+export type CompactionMergeGroup = z.infer<typeof CompactionResponseSchema>["merges"][number];
+
+export const MAX_COMPACTABLE_CONTENT_CHARS = 1_600;
+const MAX_COMPACTION_BATCH_ITEMS = 25;
+const MAX_COMPACTION_BATCH_CHARS = 24_000;
+
+export function selectCompactionBatch(
+  memories: readonly MemoryDetail[],
+  startOffset = 0,
+): {
+  batch: MemoryDetail[];
+  nextOffset: number;
+  skippedLongCount: number;
+} {
+  let skippedLongCount = 0;
+  const eligible = memories.filter((m) => {
+    if (m.content.length > MAX_COMPACTABLE_CONTENT_CHARS) {
+      skippedLongCount += 1;
+      return false;
+    }
+    return true;
+  });
+
+  if (eligible.length < 4) {
+    return { batch: [], nextOffset: 0, skippedLongCount };
+  }
+
+  const normalizedStart = ((startOffset % eligible.length) + eligible.length) % eligible.length;
+  const batch: MemoryDetail[] = [];
+  let charTotal = 0;
+  let idx = normalizedStart;
+  let visited = 0;
+
+  while (
+    visited < eligible.length &&
+    batch.length < MAX_COMPACTION_BATCH_ITEMS
+  ) {
+    const item = eligible[idx]!;
+    const itemCost = item.title.length + item.content.length + 120;
+    if (batch.length >= 4 && charTotal + itemCost > MAX_COMPACTION_BATCH_CHARS) {
+      break;
+    }
+    batch.push(item);
+    charTotal += itemCost;
+    idx = (idx + 1) % eligible.length;
+    visited += 1;
+  }
+
+  const nextOffset = visited >= eligible.length ? 0 : idx;
+  return { batch, nextOffset, skippedLongCount };
+}
+
+export async function runAgentScopeCompactionPrompt(options: {
+  paseo: PaseoApi;
+  providerSlashModel: string;
+  cwd: string;
+  scopeLabel: string;
+  memories: readonly MemoryDetail[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<CompactionMergeGroup[]> {
+  if (options.signal?.aborted) {
+    throw new Error("Compaction request aborted.");
+  }
+  if (options.memories.length < 4) return [];
+
+  const candidateIds = new Set(options.memories.map((m) => m.id));
+
+  const systemPrompt = [
+    "You are a hidden memory compaction engine. Review active memories within a single scope and merge ONLY redundant, overlapping, or fragmented entries covering the same topic.",
+    "Return ONLY valid JSON matching: {\"merges\": [{ \"sourceIds\": [string, string, ...], \"title\": string, \"category\": \"preference\"|\"fact\"|\"procedure\"|\"decision\"|\"project\"|\"other\", \"content\": string, \"keywords\": string[], \"importance\": number(0..1) }]}.",
+    "Rules:",
+    "1. Only group memories that genuinely overlap or belong to the exact same topic (`sourceIds` MUST contain at least 2 exact IDs from the input list). Leave distinct unrelated memories untouched!",
+    "2. Return {\"merges\": []} if all memories are already concise and distinct.",
+    "3. Preserve ALL accurate facts, constraints, edge cases, and user preferences from every merged source memory without dropping details; keep the original language.",
+    "4. CRITICAL: Do NOT call any tools, do NOT run shell commands, and do NOT read or modify files. Reply with ONLY the raw JSON object.",
+  ].join("\n");
+
+  const userLines = [
+    `## Scope: ${options.scopeLabel}`,
+    "## Active Memories (full untruncated content; use exact `id` values in `sourceIds`):",
+    ...options.memories.map(
+      (m) =>
+        `- id=${m.id} | title=${redactMemorySecrets(m.title)} | category=${m.category} | uses=${m.useCount} | importance=${m.importance} | content=${JSON.stringify(redactMemorySecrets(m.content))}`,
+    ),
+  ];
+
+  const handle = await options.paseo.agents.create({
+    config: {
+      provider: options.providerSlashModel,
+      systemPrompt,
+    },
+    cwd: options.cwd,
+    title: "Personal Memory Compactor",
+    prompt: userLines.join("\n"),
+    background: true,
+    autoArchive: true,
+    labels: {
+      [MEMORY_EXTRACTOR_AGENT_LABEL]: "true",
+    },
+    metadata: {
+      [MEMORY_MODE_METADATA_KEY]: "off",
+    },
+  });
+
+  if (options.signal?.aborted) {
+    await handle.archive().catch(() => undefined);
+    throw new Error("Compaction request aborted.");
+  }
+
+  const onAbort = () => {
+    void handle.archive().catch(() => undefined);
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const waitPromise = handle.waitForFinish(options.timeoutMs ?? 60_000);
+    const finish = options.signal
+      ? await Promise.race([
+          waitPromise,
+          new Promise<never>((_resolve, reject) => {
+            const rejectOnAbort = () => reject(new Error("Compaction request aborted."));
+            if (options.signal!.aborted) {
+              rejectOnAbort();
+              return;
+            }
+            options.signal!.addEventListener("abort", rejectOnAbort, { once: true });
+          }),
+        ])
+      : await waitPromise;
+
+    if (options.signal?.aborted) {
+      throw new Error("Compaction request aborted.");
+    }
+    if (finish.status !== "idle") {
+      throw new Error(
+        finish.error || `Background memory compactor ended with status "${finish.status}".`,
+      );
+    }
+    let rawText = finish.lastMessage?.trim() ?? "";
+    if (!rawText && typeof handle.timeline?.refetch === "function") {
+      const page = await handle.timeline.refetch({
+        direction: "tail",
+        limit: 10,
+        wholeTurns: true,
+      });
+      rawText = page.entries
+        .map((e) => e.item)
+        .filter(
+          (item): item is { type: "assistant_message"; text: string } =>
+            item.type === "assistant_message",
+        )
+        .map((item) => item.text.trim())
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+    }
+    if (!rawText) return [];
+    const parsed = CompactionResponseSchema.parse(parseJsonFromModelText(rawText));
+    return parsed.merges.filter((group) =>
+      group.sourceIds.every((id) => candidateIds.has(id)),
+    );
+  } finally {
+    options.signal?.removeEventListener("abort", onAbort);
+    await handle.archive().catch(() => undefined);
   }
 }
 

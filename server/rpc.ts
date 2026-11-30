@@ -8,12 +8,14 @@ import {
   deleteMemoriesRpc,
   editMemoryRpc,
   feedbackMemoryRpc,
+  getScheduleStatusesRpc,
   getStateRpc,
   getWorkspaceMemoriesRpc,
   memoryChangesSubscription,
   MEMORY_TIMELINE_KIND,
   MEMORY_TIMELINE_VERSION,
   promoteMemoryRpc,
+  runScheduleNowRpc,
   runSlashCommandRpc,
   searchMemoriesRpc,
   setComposerModeRpc,
@@ -34,6 +36,7 @@ import { parseMemoryCommand } from "./core/policy";
 import { retrieveRelevantMemoryMatches } from "./core/retrieval";
 import type { WorkspaceProjectResolver } from "./project-resolver";
 import type { MemoryService } from "./service/memory-service";
+import type { MemoryScheduleRunner } from "./service/scheduler";
 import { parseAgentMemoryMode, resolveConsistentLiveAgentSnapshot } from "./tools";
 
 export interface ChangeBroadcaster {
@@ -98,11 +101,23 @@ export function registerMemoryRpcs(options: {
   service: MemoryService;
   projectResolver: WorkspaceProjectResolver;
   broadcaster: ChangeBroadcaster;
+  scheduler?: MemoryScheduleRunner;
+  onPaseoObserved?: (paseo: PaseoApi) => void;
   getSettings: () => PersonalMemoryPluginSettings;
 }): void {
-  const { server, service, projectResolver, broadcaster, getSettings } = options;
+  const {
+    server,
+    service,
+    projectResolver,
+    broadcaster,
+    scheduler,
+    onPaseoObserved,
+  } = options;
 
-  server.handle(getStateRpc, async () => service.getState());
+  server.handle(getStateRpc, async (_input, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    return service.getState();
+  });
 
   server.handle(updateStoreSettingsRpc, async (patch) =>
     service.enqueueWrite(() =>
@@ -357,11 +372,29 @@ export function registerMemoryRpcs(options: {
     ),
   );
 
-  server.handle(consolidateMemoriesRpc, async () =>
-    service.enqueueWrite(() =>
-      service.store.runWithLockAsync(() => service.consolidate()),
-    ),
-  );
+  server.handle(consolidateMemoriesRpc, async (_input, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    return service.enqueueWrite(() => service.consolidateAsync());
+  });
+
+  server.handle(getScheduleStatusesRpc, async (_input, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    return {
+      statuses: scheduler?.getStatuses() ?? [],
+    };
+  });
+
+  server.handle(runScheduleNowRpc, async ({ scheduleId }, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    if (!scheduler) {
+      return {
+        ok: false,
+        summary: "定时任务调度器尚未初始化。",
+        status: null,
+      };
+    }
+    return scheduler.executeSchedule(scheduleId, paseo);
+  });
 
   server.handle(searchMemoriesRpc, async ({ query, scopeType, category, includeInactive }) => {
     const state = service.getState();

@@ -452,12 +452,18 @@ function releaseOwnedLockFile(lockPath: string, ownerToken: string): void {
   }
 }
 
-export function withStoreLockSync<T>(canonicalRoot: string, fn: () => T): T {
+export function withStoreLockSync<T>(
+  canonicalRoot: string,
+  fn: () => T,
+  options?: { preAcquireCheck?: () => void },
+): T {
   const inheritedRoots = ownedLockRootsContext.getStore();
   if (inheritedRoots?.has(canonicalRoot)) {
+    options?.preAcquireCheck?.();
     ensurePrivateRootDir(canonicalRoot);
     return fn();
   }
+  options?.preAcquireCheck?.();
   ensurePrivateRootDir(canonicalRoot);
   const lockPath = assertWithinPinnedRoot(canonicalRoot, path.join(canonicalRoot, ".store.lock"));
   const ownerToken = randomUUID();
@@ -474,6 +480,7 @@ export function withStoreLockSync<T>(canonicalRoot: string, fn: () => T): T {
       continue;
     }
     sleepSpin(15);
+    options?.preAcquireCheck?.();
   }
 
   if (!acquired) {
@@ -556,6 +563,9 @@ export async function withStoreLockAsync<T>(
         continue;
       }
       await waitAsyncWithAbort(15, options?.signal);
+      if (options?.preAcquireCheck) {
+        await options.preAcquireCheck();
+      }
     }
 
     if (!acquired) {
