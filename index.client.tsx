@@ -1,9 +1,11 @@
-import type {
-  PluginButtonRegistration,
-  PluginClientContext,
-  PluginSidebarItemProps,
+import {
+  type PluginButtonRegistration,
+  type PluginClientContext,
+  type PluginSidebarItemProps,
+  useTranslation,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { memoryTranslations } from "./client/i18n";
 import {
   MEMORY_TIMELINE_KIND,
   MEMORY_TIMELINE_VERSION,
@@ -20,10 +22,11 @@ import { MemorySettingsScreen } from "./client/SettingsScreen";
 import { WorkspaceMemoryPanel } from "./client/WorkspaceMemoryPanel";
 
 function MemorySidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  const { t } = useTranslation(memoryTranslations);
   return (
     <SidebarRow
       icon="Brain"
-      label="Memory"
+      label={t("plugin.sidebarLabel")}
       active={currentScreen?.screenId === "memory"}
       onPress={() => openScreen({ screenId: "memory" })}
     />
@@ -82,24 +85,24 @@ export default function contribute(client: PluginClientContext) {
   const cleanups = [
     client.addScreen({
       id: "memory",
-      title: "Personal Memory",
+      title: memoryTranslations.message("plugin.screenTitle"),
       Component: MemoryScreen,
     }),
     client.addSidebarHeaderItem({
       id: "memory",
-      title: "Memory",
+      title: memoryTranslations.message("plugin.sidebarLabel"),
       Component: MemorySidebarItem,
     }),
     client.addWorkspacePanel({
       id: "workspace-memory",
-      title: "Shared Memory",
+      title: memoryTranslations.message("plugin.workspacePanelTitle"),
       icon: "Brain",
       locations: ["workspace", "explorer"],
       Component: WorkspaceMemoryPanel,
     }),
     client.addCommandCenterItem({
       id: "open-memory-screen",
-      title: "Open Personal Memory",
+      title: memoryTranslations.message("plugin.cmdOpenMemory"),
       icon: "Brain",
       keywords: ["memory", "记忆", "knowledge"],
       context: "global",
@@ -109,7 +112,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addCommandCenterItem({
       id: "open-workspace-memory",
-      title: "Open Workspace Shared Memory",
+      title: memoryTranslations.message("plugin.cmdOpenWorkspace"),
       icon: "Brain",
       keywords: ["memory", "workspace", "共享记忆"],
       context: "workspace",
@@ -123,7 +126,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addSlashCommand({
       name: "memory",
-      description: "控制当前 Agent 共享记忆（status | on | read-only | off | forget [topic]）",
+      description: memoryTranslations.message("plugin.slashDescription"),
       argumentHint: "status | on | read-only | off | forget [topic]",
       context: "agent",
       async onSubmit({ agent, workspace, args, rpc }) {
@@ -142,7 +145,7 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addSettingsScreen({
       id: "personal-memory",
-      title: "Personal Memory",
+      title: memoryTranslations.message("plugin.screenTitle"),
       icon: "Brain",
       Component: MemorySettingsScreen,
     }),

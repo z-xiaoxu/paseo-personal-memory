@@ -4,6 +4,7 @@ import {
   useRpc,
   useSettings,
   useSubscription,
+  useTranslation,
 } from "@getpaseo/plugin/client";
 import {
   Loading,
@@ -34,10 +35,12 @@ import {
   type PersonalMemoryPluginSettings,
 } from "../shared/settings";
 import { ActionButton, Badge } from "./components";
+import { memoryTranslations } from "./i18n";
 
 interface HostProviderOption {
   id: string;
-  label: string;
+  statusKind: "ready" | "disabled" | "unavailable" | "other";
+  rawStatus: string;
   ready: boolean;
 }
 
@@ -54,20 +57,25 @@ type ScheduleStatusMap = Record<StringKey, MemoryScheduleStatusItem>;
 
 type RevisionListener = (nextRevision: string) => void;
 
-const SCHEDULE_INTERVAL_OPTIONS = [
-  { label: "每 1 小时", value: "1" },
-  { label: "每 6 小时", value: "6" },
-  { label: "每 12 小时", value: "12" },
-  { label: "每 24 小时（每天）", value: "24" },
-  { label: "每 72 小时（每 3 天）", value: "72" },
-  { label: "每 168 小时（每周）", value: "168" },
-] as const;
-
 export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const paseo = usePaseo();
   const pluginSettings = useSettings(personalMemorySettings);
   const toast = useToast();
   const queryClient = useQueryClient();
+  const { t } = useTranslation(memoryTranslations);
+
+  const scheduleIntervalOptions = useMemo(
+    () =>
+      [
+        { label: t("settings.interval1h"), value: "1" },
+        { label: t("settings.interval6h"), value: "6" },
+        { label: t("settings.interval12h"), value: "12" },
+        { label: t("settings.interval24h"), value: "24" },
+        { label: t("settings.interval72h"), value: "72" },
+        { label: t("settings.interval168h"), value: "168" },
+      ] as const,
+    [t],
+  );
 
   const getState = useRpc(getStateRpc);
   const updateStoreSettings = useRpc(updateStoreSettingsRpc);
@@ -127,15 +135,12 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           if (!id || seen.has(id)) continue;
           seen.add(id);
           const ready = entry.enabled !== false && entry.status === "ready";
-          const statusLabel =
-            entry.enabled === false
-              ? "已禁用"
-              : ready
-                ? "可用"
-                : entry.status;
+          const statusKind =
+            entry.enabled === false ? "disabled" : ready ? "ready" : "other";
           result.push({
             id,
-            label: `${id} (${statusLabel})`,
+            statusKind,
+            rawStatus: entry.status,
             ready,
           });
         }
@@ -148,7 +153,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           seen.add(id);
           result.push({
             id,
-            label: `${id} (${item.available ? "可用" : "未就绪"})`,
+            statusKind: item.available ? "ready" : "unavailable",
+            rawStatus: item.available ? "ready" : "unavailable",
             ready: item.available,
           });
         }
@@ -232,7 +238,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     mutationFn: updateStoreSettings,
     onSuccess: () => {
       invalidateStoreState();
-      toast.show("存储配置已更新", { variant: "success" });
+      toast.show(t("settings.toastStoreUpdated"), { variant: "success" });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -247,7 +253,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     return (
       <View style={{ flex: 1, padding: 20, backgroundColor: theme.colors.surface0, gap: 10 }}>
         <Text style={{ color: theme.colors.statusDanger, fontSize: 14 }}>
-          插件配置加载失败: {pluginSettings.error}
+          {t("settings.loadPluginError", { error: pluginSettings.error })}
         </Text>
       </View>
     );
@@ -257,10 +263,12 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     return (
       <View style={{ flex: 1, padding: 20, backgroundColor: theme.colors.surface0, gap: 10 }}>
         <Text style={{ color: theme.colors.statusDanger, fontSize: 14 }}>
-          记忆库状态读取失败:{" "}
-          {storeStateQuery.error instanceof Error
-            ? storeStateQuery.error.message
-            : String(storeStateQuery.error)}
+          {t("settings.loadStoreError", {
+            error:
+              storeStateQuery.error instanceof Error
+                ? storeStateQuery.error.message
+                : String(storeStateQuery.error),
+          })}
         </Text>
       </View>
     );
@@ -305,7 +313,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         if (!ok) {
           await new Promise((r) => setTimeout(r, 0));
           toast.error(
-            latestPluginSnapRef.current.saveError || "保存配置冲突或失败，请重试。",
+            latestPluginSnapRef.current.saveError || t("settings.toastSaveConflict"),
           );
           return;
         }
@@ -356,7 +364,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const handleAddSchedule = () => {
     if (pluginValues.schedules.length >= 12) {
-      toast.error("最多可配置 12 个定时整理任务。");
+      toast.error(t("settings.toastMaxSchedules"));
       return;
     }
     enqueuePluginMutation(
@@ -365,7 +373,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         const uniqueSuffix = `${Date.now().toString(36)}-${nextIndex}`;
         const newTask: MemoryScheduleTask = {
           id: `sched-${uniqueSuffix}`,
-          name: `定时 Agent 整理 #${nextIndex}`,
+          name: t("settings.newScheduleName", { index: nextIndex }),
           enabled: true,
           kind: "agent-compact",
           intervalHours: 24,
@@ -374,7 +382,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         };
         return { ...cur, schedules: [...cur.schedules, newTask] };
       },
-      { successMessage: "已新增定时整理任务" },
+      { successMessage: t("settings.toastScheduleAdded") },
     );
   };
 
@@ -385,7 +393,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         schedules: cur.schedules.filter((item) => item.id !== scheduleId),
       }),
       {
-        successMessage: "已删除定时整理任务",
+        successMessage: t("settings.toastScheduleDeleted"),
         onCommitted: () => {
           delete nameDraftsRef.current[scheduleId];
           setNameDrafts((prev) => {
@@ -401,6 +409,18 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const hostProviders = providersQuery.data ?? [];
   const modelsByProvider = modelsMapQuery.data ?? {};
 
+  const formatProviderOptionLabel = (provider: HostProviderOption): string => {
+    const statusLabel =
+      provider.statusKind === "disabled"
+        ? t("settings.providerDisabled")
+        : provider.statusKind === "ready"
+          ? t("settings.providerReady")
+          : provider.statusKind === "unavailable"
+            ? t("settings.providerUnavailable")
+            : provider.rawStatus;
+    return `${provider.id} (${statusLabel})`;
+  };
+
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
@@ -409,25 +429,25 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         gap: 18,
       }}
     >
-      <SettingsSection title="基础行为（纯本地存储）">
+      <SettingsSection title={t("settings.sectionCore")}>
         <SettingsCard>
           <SettingsSwitch
-            label="启用共享记忆"
-            hint="向 Paseo 内的主 Agent 与 Subagent 提供共享记忆读写能力"
+            label={t("settings.enableLabel")}
+            hint={t("settings.enableHint")}
             value={storeSettings.enabled}
             disabled={savingAny}
             onValueChange={(enabled) => storeSettingsMutation.mutate({ enabled })}
           />
           <SettingsSwitch
-            label="自动实时沉淀与整理记忆"
-            hint="开启后直接由当前对话的主 Agent 在对话中实时自整理长期偏好、规范与决策（零额外后台调用，同时保留“请记住”显式口令兜底）；关闭后仅响应手动保存"
+            label={t("settings.autoExtractLabel")}
+            hint={t("settings.autoExtractHint")}
             value={storeSettings.autoExtract}
             disabled={savingAny}
             onValueChange={(autoExtract) => storeSettingsMutation.mutate({ autoExtract })}
           />
           <SettingsSwitch
-            label="Workspace 归档时自动晋升决策"
-            hint="归档工作区时，将显式/高价值协作记忆晋升至所属 Project，其余临时记忆自动过期"
+            label={t("settings.promoteLabel")}
+            hint={t("settings.promoteHint")}
             value={pluginValues.promoteWorkspaceOnArchive}
             disabled={savingAny}
             onValueChange={(promoteWorkspaceOnArchive) =>
@@ -435,8 +455,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             }
           />
           <SettingsSwitch
-            label="在对话时间线显示自动沉淀提示"
-            hint="自动沉淀出新记忆时在时间线插入轻量提示卡片"
+            label={t("settings.noticesLabel")}
+            hint={t("settings.noticesHint")}
             value={pluginValues.showTimelineNotices}
             disabled={savingAny}
             onValueChange={(showTimelineNotices) =>
@@ -447,10 +467,10 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       </SettingsSection>
 
       <SettingsSection
-        title="多定时整理任务（独立配置周期 / Agent / 模型）"
+        title={t("settings.sectionSchedules")}
         trailing={
           <ActionButton
-            label="新增定时任务"
+            label={t("settings.addSchedule")}
             icon="Plus"
             tone="primary"
             disabled={savingAny || pluginValues.schedules.length >= 12}
@@ -464,10 +484,10 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             <SettingsCard>
               <View style={{ padding: 16, gap: 6 }}>
                 <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                  暂未配置定时整理任务
+                  {t("settings.emptySchedulesTitle")}
                 </Text>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  点击右上角「新增定时任务」，即可按时间与被查询频次定期做多维 LRU 淘汰，或指定特定 Agent 与模型定期合并冗余记忆。
+                  {t("settings.emptySchedulesHint")}
                 </Text>
               </View>
             </SettingsCard>
@@ -478,22 +498,25 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 (runScheduleMutation.isPending && runScheduleMutation.variables === sched.id);
 
               const intervalStr = String(sched.intervalHours);
-              const intervalOptions = SCHEDULE_INTERVAL_OPTIONS.some(
+              const intervalOptions = scheduleIntervalOptions.some(
                 (o) => o.value === intervalStr,
               )
-                ? SCHEDULE_INTERVAL_OPTIONS
+                ? scheduleIntervalOptions
                 : [
-                    ...SCHEDULE_INTERVAL_OPTIONS,
-                    { label: `每 ${intervalStr} 小时`, value: intervalStr },
+                    ...scheduleIntervalOptions,
+                    { label: t("settings.intervalCustom", { hours: intervalStr }), value: intervalStr },
                   ];
 
               const providerValue = sched.provider || "auto";
               const providerOptions = [
-                { label: "自动选用当前就绪 Agent (auto)", value: "auto" },
-                ...hostProviders.map((p) => ({ label: p.label, value: p.id })),
+                { label: t("settings.providerAuto"), value: "auto" },
+                ...hostProviders.map((p) => ({
+                  label: formatProviderOptionLabel(p),
+                  value: p.id,
+                })),
                 ...(providerValue !== "auto" &&
                 !hostProviders.some((p) => p.id === providerValue)
-                  ? [{ label: `${providerValue} (已保存)`, value: providerValue }]
+                  ? [{ label: t("settings.providerSaved", { provider: providerValue }), value: providerValue }]
                   : []),
               ];
 
@@ -502,20 +525,22 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
               const defaultModelObj = fetchedModels.find((m) => m.isDefault);
               const defaultModelLabel =
                 providerValue === "auto"
-                  ? "跟随所选 Agent 的默认模型"
+                  ? t("settings.modelFollowAuto")
                   : defaultModelObj
-                    ? `使用默认模型（${defaultModelObj.label}）`
-                    : "使用该 Agent 的默认模型";
+                    ? t("settings.modelDefaultNamed", { label: defaultModelObj.label })
+                    : t("settings.modelDefaultGeneric");
 
               const modelValue = sched.model || "";
               const modelOptions = [
                 { label: defaultModelLabel, value: "" },
                 ...fetchedModels.map((m) => ({
-                  label: m.isDefault ? `${m.label} · 默认` : m.label,
+                  label: m.isDefault
+                    ? t("settings.modelDefaultSuffix", { label: m.label })
+                    : m.label,
                   value: m.id,
                 })),
                 ...(modelValue && !fetchedModels.some((m) => m.id === modelValue)
-                  ? [{ label: `${modelValue} (自定义/已保存)`, value: modelValue }]
+                  ? [{ label: t("settings.modelSaved", { model: modelValue }), value: modelValue }]
                   : []),
               ];
 
@@ -536,24 +561,34 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     }}
                   >
                     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                      <Badge label={`定时 #${idx + 1}`} tone="accent" theme={theme} />
+                      <Badge
+                        label={t("settings.badgeSchedule", { index: idx + 1 })}
+                        tone="accent"
+                        theme={theme}
+                      />
                       <Badge
                         label={
                           sched.kind === "agent-compact"
-                            ? "Agent 智能合并 + LRU/GC"
-                            : "纯本地 LRU 淘汰 + 磁盘 GC"
+                            ? t("settings.badgeCompact")
+                            : t("settings.badgeLruGc")
                         }
                         theme={theme}
                       />
                       <Badge
-                        label={isRunning ? "执行中..." : sched.enabled ? "已启用" : "已暂停"}
+                        label={
+                          isRunning
+                            ? t("settings.badgeRunning")
+                            : sched.enabled
+                              ? t("settings.badgeEnabled")
+                              : t("settings.badgePaused")
+                        }
                         tone={isRunning ? "accent" : sched.enabled ? "success" : "muted"}
                         theme={theme}
                       />
                     </View>
                     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                       <ActionButton
-                        label={isRunning ? "执行中..." : "立即执行"}
+                        label={isRunning ? t("settings.running") : t("settings.runNow")}
                         icon="Play"
                         tone="primary"
                         disabled={isRunning || savingAny}
@@ -561,7 +596,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                         onPress={() => runScheduleMutation.mutate(sched.id)}
                       />
                       <ActionButton
-                        label="删除"
+                        label={t("common.delete")}
                         icon="Trash2"
                         tone="danger"
                         disabled={isRunning || savingAny}
@@ -571,7 +606,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     </View>
                   </View>
 
-                  <SettingsRow label="任务名称" hint="用于区分不同的周期性记忆维护计划">
+                  <SettingsRow label={t("settings.nameLabel")} hint={t("settings.nameHint")}>
                     <TextInput
                       value={draftName}
                       editable={!savingAny}
@@ -599,14 +634,14 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                           updateScheduleAt(
                             sched.id,
                             { name: trimmed },
-                            "任务名称已更新",
+                            t("settings.toastScheduleNameUpdated"),
                             clearDraftIfUnchanged,
                           );
                         } else {
                           clearDraftIfUnchanged();
                         }
                       }}
-                      placeholder="输入定时任务名称"
+                      placeholder={t("settings.namePlaceholder")}
                       placeholderTextColor={theme.colors.foregroundMuted}
                       style={{
                         color: theme.colors.foreground,
@@ -623,46 +658,46 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                   </SettingsRow>
 
                   <SettingsSwitch
-                    label="启用此定时任务"
-                    hint="开启后由 Paseo 本地守护进程按设定周期自动调度运行"
+                    label={t("settings.enableScheduleLabel")}
+                    hint={t("settings.enableScheduleHint")}
                     value={sched.enabled}
                     disabled={savingAny}
                     onValueChange={(enabled) =>
                       updateScheduleAt(
                         sched.id,
                         { enabled },
-                        enabled ? "已启用定时任务" : "已暂停定时任务",
+                        enabled ? t("settings.toastScheduleEnabled") : t("settings.toastSchedulePaused"),
                       )
                     }
                   />
 
                   <SettingsSelect<MemoryScheduleKind>
-                    label="整理动作"
+                    label={t("settings.kindLabel")}
                     hint={
                       sched.kind === "agent-compact"
-                        ? "先唤醒下方指定的 Agent 与模型合并同作用域重复/碎片记忆（保留累计查询次数），再执行多维 LRU 淘汰与物理清理"
-                        : "不调用任何大模型，纯本地按「时间 × 被查询频次 × 重要度 × 反馈」执行多维 LRU 淘汰并物理清扫历史残留文件"
+                        ? t("settings.kindHintCompact")
+                        : t("settings.kindHintLru")
                     }
                     value={sched.kind}
                     options={[
                       {
-                        label: "纯本地多维 LRU 淘汰 + 物理 GC（零模型调用）",
+                        label: t("settings.kindOptionLru"),
                         value: "lru-gc",
                       },
                       {
-                        label: "指定 Agent 智能合并去重 + 多维 LRU / GC",
+                        label: t("settings.kindOptionCompact"),
                         value: "agent-compact",
                       },
                     ]}
                     disabled={savingAny}
                     onValueChange={(kind) =>
-                      updateScheduleAt(sched.id, { kind }, "定时任务类型已更新")
+                      updateScheduleAt(sched.id, { kind }, t("settings.toastScheduleKindUpdated"))
                     }
                   />
 
                   <SettingsSelect
-                    label="执行周期"
-                    hint="距离上次整理超过该时长时，也会在守护进程启动后自动补跑"
+                    label={t("settings.intervalLabel")}
+                    hint={t("settings.intervalHint")}
                     value={intervalStr}
                     options={intervalOptions}
                     disabled={savingAny}
@@ -670,7 +705,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                       updateScheduleAt(
                         sched.id,
                         { intervalHours: Math.max(1, Number(val) || 24) },
-                        "执行周期已更新",
+                        t("settings.toastScheduleIntervalUpdated"),
                       )
                     }
                   />
@@ -678,8 +713,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                   {sched.kind === "agent-compact" ? (
                     <>
                       <SettingsSelect
-                        label="执行 Agent（Provider）"
-                        hint="选择由本机 Paseo 已接入的哪一个 Agent Provider 负责后台合并（隐藏运行、完成后自动归档）"
+                        label={t("settings.providerLabel")}
+                        hint={t("settings.providerHint")}
                         value={providerValue}
                         options={providerOptions}
                         disabled={savingAny}
@@ -687,16 +722,16 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                           updateScheduleAt(
                             sched.id,
                             { provider, model: "" },
-                            `已切换执行 Agent 为 ${provider}`,
+                            t("settings.toastProviderUpdated", { provider }),
                           )
                         }
                       />
                       <SettingsSelect
-                        label="执行模型（Model）"
+                        label={t("settings.modelLabel")}
                         hint={
                           providerValue === "auto"
-                            ? "先在上方指定具体的 Agent Provider（例如 antigravity 或 codex），即可精确选择其旗下的轻量/主力模型"
-                            : "可为定时整理单独挑选更快或更省额度的模型（如 Flash / Mini 模型）"
+                            ? t("settings.modelHintAuto")
+                            : t("settings.modelHintPick")
                         }
                         value={modelValue}
                         options={modelOptions}
@@ -705,7 +740,9 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                           updateScheduleAt(
                             sched.id,
                             { model },
-                            model ? `已指定模型 ${model}` : "已恢复使用默认模型",
+                            model
+                              ? t("settings.toastModelUpdated", { model })
+                              : t("settings.toastModelDefault"),
                           )
                         }
                       />
@@ -724,17 +761,19 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     >
                       {status.lastRunAt ? (
                         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                          上次运行: {new Date(status.lastRunAt).toLocaleString()}
+                          {t("settings.lastRunAt", {
+                            time: new Date(status.lastRunAt).toLocaleString(),
+                          })}
                         </Text>
                       ) : null}
                       {status.lastSummary ? (
                         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                          最近结果: {status.lastSummary}
+                          {t("settings.lastSummary", { summary: status.lastSummary })}
                         </Text>
                       ) : null}
                       {status.lastError ? (
                         <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-                          执行报错: {status.lastError}
+                          {t("settings.lastError", { error: status.lastError })}
                         </Text>
                       ) : null}
                     </View>
@@ -746,18 +785,18 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </View>
       </SettingsSection>
 
-      <SettingsSection title="LRU 容量水位线、物理清理与本地加密">
+      <SettingsSection title={t("settings.sectionStorage")}>
         <SettingsCard>
           <SettingsSelect
-            label="自动记忆闲置过期天数"
-            hint="按「最后活跃时间 = max(更新时间, 最后被查询/读取时间)」计算；经常被检索命中的记忆会自动续期，显式保存的记忆不因闲置过期"
+            label={t("settings.retentionLabel")}
+            hint={t("settings.retentionHint")}
             value={String(storeSettings.retentionDays)}
             options={[
-              { label: "永不因闲置过期", value: "0" },
-              { label: "30 天未查询则过期", value: "30" },
-              { label: "90 天未查询则过期（推荐）", value: "90" },
-              { label: "180 天未查询则过期", value: "180" },
-              { label: "365 天未查询则过期", value: "365" },
+              { label: t("settings.retentionNever"), value: "0" },
+              { label: t("settings.retention30d"), value: "30" },
+              { label: t("settings.retention90d"), value: "90" },
+              { label: t("settings.retention180d"), value: "180" },
+              { label: t("settings.retention365d"), value: "365" },
             ]}
             disabled={savingAny}
             onValueChange={(val) =>
@@ -765,15 +804,15 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             }
           />
           <SettingsSelect
-            label="活跃记忆容量上限（多维加权 LRU 水位线）"
-            hint="当生效记忆总数超过此上限时，综合「被查询次数、最近访问时间、显式/自动来源、有用反馈、重要度」淘汰最低分条目，防止无限膨胀"
+            label={t("settings.capLabel")}
+            hint={t("settings.capHint")}
             value={String(storeSettings.maxActiveMemories)}
             options={[
-              { label: "100 条（精简）", value: "100" },
-              { label: "300 条（推荐）", value: "300" },
-              { label: "500 条", value: "500" },
-              { label: "1000 条", value: "1000" },
-              { label: "2000 条（大容量）", value: "2000" },
+              { label: t("settings.cap100"), value: "100" },
+              { label: t("settings.cap300"), value: "300" },
+              { label: t("settings.cap500"), value: "500" },
+              { label: t("settings.cap1000"), value: "1000" },
+              { label: t("settings.cap2000"), value: "2000" },
             ]}
             disabled={savingAny}
             onValueChange={(val) =>
@@ -781,14 +820,14 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             }
           />
           <SettingsSelect
-            label="历史/过期条目物理清理宽限天数（磁盘 GC）"
-            hint="已过期、被替代或被标为错误的条目超过宽限期后，彻底从磁盘删除对应 .md 文件与 catalog 记录"
+            label={t("settings.graceLabel")}
+            hint={t("settings.graceHint")}
             value={String(storeSettings.inactiveGraceDays)}
             options={[
-              { label: "立即物理清理（0 天）", value: "0" },
-              { label: "保留 7 天后物理删除", value: "7" },
-              { label: "保留 30 天后物理删除（推荐）", value: "30" },
-              { label: "保留 90 天后物理删除", value: "90" },
+              { label: t("settings.grace0d"), value: "0" },
+              { label: t("settings.grace7d"), value: "7" },
+              { label: t("settings.grace30d"), value: "30" },
+              { label: t("settings.grace90d"), value: "90" },
             ]}
             disabled={savingAny}
             onValueChange={(val) =>
@@ -796,8 +835,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             }
           />
           <SettingsSwitch
-            label="AES-256-GCM 静态加密"
-            hint="开启后，目录、总览与所有细节正文均使用本机 content.key 加密落盘，并清扫遗留明文索引（卸载重装插件不会重置此状态）"
+            label={t("settings.encryptLabel")}
+            hint={t("settings.encryptHint")}
             value={storeSettings.encryptAtRest}
             disabled={savingAny}
             onValueChange={(encryptAtRest) => storeSettingsMutation.mutate({ encryptAtRest })}

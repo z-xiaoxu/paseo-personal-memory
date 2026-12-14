@@ -4,7 +4,7 @@ import {
   type AgentToolDefinition,
   type PluginHookAgent,
 } from "@getpaseo/plugin/server";
-import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
+import { PARENT_AGENT_ID_LABEL, type PaseoApi } from "./paseo-types";
 import { z } from "zod";
 import {
   MemoryCategorySchema,
@@ -15,7 +15,6 @@ import {
   type MemoryScope,
 } from "../shared/memory-types";
 import { MEMORY_MODE_METADATA_KEY } from "../shared/settings";
-import type { PaseoApi } from "@getpaseo/client";
 import { describeMemoryScope } from "./core/policy";
 import { validateMemoryFieldsSafety } from "./core/safety";
 import type { WorkspaceProjectResolver } from "./project-resolver";

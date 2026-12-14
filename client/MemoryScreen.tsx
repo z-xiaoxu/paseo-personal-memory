@@ -2,6 +2,7 @@ import {
   type PluginScreenProps,
   useRpc,
   useSubscription,
+  useTranslation,
 } from "@getpaseo/plugin/client";
 import { Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -22,11 +23,13 @@ import type { MemoryCategory, MemoryDetail } from "../shared/memory-types";
 import {
   ActionButton,
   Badge,
-  MEMORY_CATEGORIES,
+  formatCategoryLabel,
+  MEMORY_CATEGORY_VALUES,
   MemoryCard,
   MemoryEditorModal,
   type MemoryEditorValue,
 } from "./components";
+import { memoryTranslations } from "./i18n";
 
 type ScopeFilter = "all" | "global" | "project" | "workspace" | "assistant";
 type CategoryFilter = "all" | MemoryCategory;
@@ -34,6 +37,7 @@ type CategoryFilter = "all" | MemoryCategory;
 export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const { t } = useTranslation(memoryTranslations);
 
   const getState = useRpc(getStateRpc);
   const searchMemories = useRpc(searchMemoriesRpc);
@@ -127,7 +131,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
       setEditorOpen(false);
       setEditingDetail(null);
       invalidateAll();
-      toast.show("记忆已保存", { variant: "success" });
+      toast.show(t("screen.toastSaved"), { variant: "success" });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -138,7 +142,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
     mutationFn: (id: string) => deleteMemories({ ids: [id] }),
     onSuccess: () => {
       invalidateAll();
-      toast.show("已删除记忆", { variant: "info" });
+      toast.show(t("screen.toastDeleted"), { variant: "info" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -148,7 +152,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
       feedbackMemory({ id, value }),
     onSuccess: () => {
       invalidateAll();
-      toast.show("已更新反馈", { variant: "success" });
+      toast.show(t("screen.toastFeedback"), { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -165,7 +169,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
         setSummaryDirty(false);
       }
       invalidateAll();
-      toast.show("全局总览已保存", { variant: "success" });
+      toast.show(t("screen.toastSummarySaved"), { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -175,7 +179,11 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
     onSuccess: (res) => {
       invalidateAll();
       toast.show(
-        `整理完成：闲置过期 ${res.expiredCount} 条 · LRU 淘汰 ${res.evictedCount} 条 · 物理清理 ${res.purgedCount} 条`,
+        t("screen.toastConsolidated", {
+          expired: res.expiredCount,
+          evicted: res.evictedCount,
+          purged: res.purgedCount,
+        }),
         { variant: "info" },
       );
     },
@@ -187,12 +195,12 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
 
   const scopeFilters: readonly { value: ScopeFilter; label: string }[] = useMemo(
     () => [
-      { value: "all", label: "全部" },
-      { value: "global", label: "全局" },
-      { value: "project", label: "项目" },
-      { value: "workspace", label: "工作区" },
+      { value: "all", label: t("common.all") },
+      { value: "global", label: t("scope.global") },
+      { value: "project", label: t("scope.project") },
+      { value: "workspace", label: t("scope.workspace") },
     ],
-    [],
+    [t],
   );
 
   if (stateQuery.isLoading && !state) {
@@ -218,28 +226,28 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
       >
         <View style={{ gap: 4 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: layout.compact ? 20 : 24, fontWeight: "700" }}>
-            Personal Memory
+            {t("plugin.screenTitle")}
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            纯本地多 Agent 共享记忆 · 存储目录 {state?.rootPath ?? "~/.personal-memory"}
+            {t("screen.subtitle", { path: state?.rootPath ?? "~/.personal-memory" })}
           </Text>
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <ActionButton
-            label={showSummaryEditor ? "收起个人说明书" : "编辑个人说明书"}
+            label={showSummaryEditor ? t("screen.hideSummary") : t("screen.editSummary")}
             icon="BookOpen"
             theme={theme}
             onPress={() => setShowSummaryEditor((v) => !v)}
           />
           <ActionButton
-            label="LRU 整理清理"
+            label={t("screen.consolidate")}
             icon="RefreshCw"
             disabled={consolidateMutation.isPending}
             theme={theme}
             onPress={() => consolidateMutation.mutate()}
           />
           <ActionButton
-            label="新增记忆"
+            label={t("screen.addMemory")}
             icon="Plus"
             tone="primary"
             theme={theme}
@@ -254,16 +262,33 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
       {/* Stats */}
       {state ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <Badge label={`生效中: ${state.statusCounts.active}`} tone="success" theme={theme} />
-          <Badge label={`已修订: ${state.statusCounts.superseded}`} theme={theme} />
-          <Badge label={`已过期: ${state.statusCounts.expired}`} tone="warning" theme={theme} />
           <Badge
-            label={state.settings.encryptAtRest ? "AES-256-GCM 静态加密" : "本地明文 Markdown"}
+            label={t("screen.statActive", { count: state.statusCounts.active })}
+            tone="success"
+            theme={theme}
+          />
+          <Badge
+            label={t("screen.statSuperseded", { count: state.statusCounts.superseded })}
+            theme={theme}
+          />
+          <Badge
+            label={t("screen.statExpired", { count: state.statusCounts.expired })}
+            tone="warning"
+            theme={theme}
+          />
+          <Badge
+            label={
+              state.settings.encryptAtRest
+                ? t("screen.statEncrypted")
+                : t("screen.statPlaintext")
+            }
             tone={state.settings.encryptAtRest ? "accent" : "muted"}
             theme={theme}
           />
           <Badge
-            label={state.settings.autoExtract ? "主 Agent 自动提取: 开" : "自动提取: 关"}
+            label={
+              state.settings.autoExtract ? t("screen.statAutoOn") : t("screen.statAutoOff")
+            }
             theme={theme}
           />
         </View>
@@ -282,10 +307,10 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
           }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-            个人说明书（summary.md）
+            {t("screen.summaryTitle")}
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            所有主 Agent 与 Subagent 在需要了解你的长期背景与通用习惯时，可两跳按需查阅此总览。
+            {t("screen.summaryHint")}
           </Text>
           <TextInput
             value={summaryDraft}
@@ -296,7 +321,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
             }}
             multiline
             numberOfLines={6}
-            placeholder="写下你的技术栈偏好、回复习惯、通用约束等..."
+            placeholder={t("screen.summaryPlaceholder")}
             placeholderTextColor={theme.colors.foregroundMuted}
             style={{
               color: theme.colors.foreground,
@@ -312,7 +337,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
           />
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
             <ActionButton
-              label={summaryMutation.isPending ? "保存中..." : "保存总览"}
+              label={summaryMutation.isPending ? t("common.saving") : t("screen.saveSummary")}
               tone="primary"
               disabled={!summaryDirty || summaryMutation.isPending}
               theme={theme}
@@ -327,7 +352,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
         <TextInput
           value={queryText}
           onChangeText={setQueryText}
-          placeholder="搜索记忆标题、关键词或正文..."
+          placeholder={t("screen.searchPlaceholder")}
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             color: theme.colors.foreground,
@@ -352,7 +377,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
             />
           ))}
           <ActionButton
-            label={includeInactive ? "隐藏历史/过期" : "显示历史/过期"}
+            label={includeInactive ? t("screen.hideInactive") : t("screen.showInactive")}
             tone={includeInactive ? "primary" : "default"}
             theme={theme}
             onPress={() => setIncludeInactive((v) => !v)}
@@ -361,18 +386,18 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           <ActionButton
-            label="全部分类"
+            label={t("screen.allCategories")}
             tone={categoryFilter === "all" ? "primary" : "default"}
             theme={theme}
             onPress={() => setCategoryFilter("all")}
           />
-          {MEMORY_CATEGORIES.map((item) => (
+          {MEMORY_CATEGORY_VALUES.map((item) => (
             <ActionButton
-              key={item.value}
-              label={item.label}
-              tone={categoryFilter === item.value ? "primary" : "default"}
+              key={item}
+              label={formatCategoryLabel(item, t)}
+              tone={categoryFilter === item ? "primary" : "default"}
               theme={theme}
-              onPress={() => setCategoryFilter(item.value)}
+              onPress={() => setCategoryFilter(item)}
             />
           ))}
         </View>
@@ -393,10 +418,15 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
             }}
           >
             <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
-              加载记忆失败: {listQuery.error instanceof Error ? listQuery.error.message : String(listQuery.error)}
+              {t("screen.loadError", {
+                error:
+                  listQuery.error instanceof Error
+                    ? listQuery.error.message
+                    : String(listQuery.error),
+              })}
             </Text>
             <ActionButton
-              label="重试"
+              label={t("common.retry")}
               icon="RefreshCw"
               theme={theme}
               onPress={() => void listQuery.refetch()}
@@ -415,10 +445,10 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-              暂无匹配的记忆
+              {t("screen.emptyTitle")}
             </Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, textAlign: "center" }}>
-              主 Agent 完成对话后会自动提取，Subagent 可通过 memory_save 主动共享，或点击右上角手动新增。
+              {t("screen.emptyHint")}
             </Text>
           </View>
         ) : (

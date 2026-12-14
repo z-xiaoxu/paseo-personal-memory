@@ -2,6 +2,7 @@ import {
   type PluginWorkspacePanelProps,
   useRpc,
   useSubscription,
+  useTranslation,
   useWorkspace,
 } from "@getpaseo/plugin/client";
 import { Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
@@ -25,6 +26,7 @@ import {
   MemoryEditorModal,
   type MemoryEditorValue,
 } from "./components";
+import { memoryTranslations } from "./i18n";
 
 export function WorkspaceMemoryPanel({
   theme,
@@ -34,6 +36,7 @@ export function WorkspaceMemoryPanel({
 }: PluginWorkspacePanelProps) {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const { t } = useTranslation(memoryTranslations);
 
   const workspace = useWorkspace(workspaceId, (ws) => ({
     name: ws.name,
@@ -97,7 +100,7 @@ export function WorkspaceMemoryPanel({
       setEditorOpen(false);
       setEditingDetail(null);
       invalidate();
-      toast.show("共享记忆已保存", { variant: "success" });
+      toast.show(t("workspace.toastSaved"), { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -106,13 +109,13 @@ export function WorkspaceMemoryPanel({
     mutationFn: async ({ id, projectId }: { id: string; projectId: string }) => {
       const res = await promoteMemory({ id, targetScope: { type: "project", id: projectId } });
       if (!res.promoted) {
-        throw new Error("目标记忆不存在或已失效，无法晋升");
+        throw new Error(t("workspace.promoteFailed"));
       }
       return res;
     },
     onSuccess: () => {
       invalidate();
-      toast.show("已晋升为项目共享记忆", { variant: "success" });
+      toast.show(t("workspace.toastPromoted"), { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -121,7 +124,7 @@ export function WorkspaceMemoryPanel({
     mutationFn: (id: string) => deleteMemories({ ids: [id] }),
     onSuccess: () => {
       invalidate();
-      toast.show("已删除记忆", { variant: "info" });
+      toast.show(t("workspace.toastDeleted"), { variant: "info" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -136,7 +139,7 @@ export function WorkspaceMemoryPanel({
     }) => feedbackMemory({ id, value }),
     onSuccess: () => {
       invalidate();
-      toast.show("已记录反馈", { variant: "success" });
+      toast.show(t("workspace.toastFeedback"), { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -158,11 +161,12 @@ export function WorkspaceMemoryPanel({
         }}
       >
         <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
-          工作区记忆加载失败:{" "}
-          {wsQuery.error instanceof Error ? wsQuery.error.message : String(wsQuery.error)}
+          {t("workspace.loadError", {
+            error: wsQuery.error instanceof Error ? wsQuery.error.message : String(wsQuery.error),
+          })}
         </Text>
         <ActionButton
-          label="重试"
+          label={t("common.retry")}
           icon="RefreshCw"
           theme={theme}
           onPress={() => void wsQuery.refetch()}
@@ -194,14 +198,14 @@ export function WorkspaceMemoryPanel({
       >
         <View style={{ gap: 4 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: 18, fontWeight: "700" }}>
-            工作区共享记忆
+            {t("workspace.title")}
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            {workspace?.name ?? workspaceId} · 同一工作区的主 Agent 与 Subagent 实时共享
+            {t("workspace.subtitle", { name: workspace?.name ?? workspaceId })}
           </Text>
         </View>
         <ActionButton
-          label="新增共享记忆"
+          label={t("workspace.addMemory")}
           icon="Plus"
           tone="primary"
           theme={theme}
@@ -213,23 +217,33 @@ export function WorkspaceMemoryPanel({
       </View>
 
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        <Badge label={`本工作区: ${activeWs.length}`} tone="accent" theme={theme} />
+        <Badge
+          label={t("workspace.badgeWorkspace", { count: activeWs.length })}
+          tone="accent"
+          theme={theme}
+        />
         <Badge
           label={
             projectId
-              ? `项目 (${workspace?.projectDisplayName ?? projectId}): ${activeProject.length}`
-              : "未关联项目"
+              ? t("workspace.badgeProject", {
+                  name: workspace?.projectDisplayName ?? projectId,
+                  count: activeProject.length,
+                })
+              : t("workspace.badgeNoProject")
           }
           tone="success"
           theme={theme}
         />
-        <Badge label={`全局生效: ${data?.globalCount ?? 0}`} theme={theme} />
+        <Badge
+          label={t("workspace.badgeGlobal", { count: data?.globalCount ?? 0 })}
+          theme={theme}
+        />
       </View>
 
       {/* Workspace memories */}
       <View style={{ gap: 10 }}>
         <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-          当前工作区协作记忆（Workspace）
+          {t("workspace.sectionWorkspace")}
         </Text>
         {activeWs.length === 0 ? (
           <View
@@ -242,7 +256,7 @@ export function WorkspaceMemoryPanel({
             }}
           >
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              暂无工作区临时协作记忆。Subagent 可通过 memory_save 写入中间结论供其他协作者读取，归档时高价值条目可自动晋升到项目记忆。
+              {t("workspace.emptyWorkspace")}
             </Text>
           </View>
         ) : (
@@ -272,7 +286,11 @@ export function WorkspaceMemoryPanel({
       {/* Project memories */}
       <View style={{ gap: 10 }}>
         <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-          所属项目长期记忆（Project{projectId ? `: ${workspace?.projectDisplayName ?? projectId}` : ""}）
+          {projectId
+            ? t("workspace.sectionProjectNamed", {
+                name: workspace?.projectDisplayName ?? projectId,
+              })
+            : t("workspace.sectionProject")}
         </Text>
         {activeProject.length === 0 ? (
           <View
@@ -285,7 +303,7 @@ export function WorkspaceMemoryPanel({
             }}
           >
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              暂无项目级共享记忆。
+              {t("workspace.emptyProject")}
             </Text>
           </View>
         ) : (

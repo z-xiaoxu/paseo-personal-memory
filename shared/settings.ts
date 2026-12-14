@@ -24,7 +24,7 @@ export type MemoryScheduleTask = z.infer<typeof MemoryScheduleTaskSchema>;
 export const DEFAULT_MEMORY_SCHEDULES: readonly MemoryScheduleTask[] = [
   {
     id: "sched-lru-gc",
-    name: "定时多维 LRU 淘汰与物理清理",
+    name: "Scheduled weighted-LRU & disk GC",
     enabled: true,
     kind: "lru-gc",
     intervalHours: 6,
@@ -33,7 +33,7 @@ export const DEFAULT_MEMORY_SCHEDULES: readonly MemoryScheduleTask[] = [
   },
   {
     id: "sched-agent-compact",
-    name: "定时 Agent 智能合并去重",
+    name: "Scheduled agent deduplication",
     enabled: false,
     kind: "agent-compact",
     intervalHours: 24,

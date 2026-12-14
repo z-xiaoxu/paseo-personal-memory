@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PaseoApi } from "./server/paseo-types";
 import {
   personalMemorySettings,
   PersonalMemorySettingsSchema,

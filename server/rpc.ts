@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
+import { PARENT_AGENT_ID_LABEL, type PaseoApi } from "./paseo-types";
 import {
   consolidateMemoriesRpc,
   createMemoryRpc,
@@ -389,7 +388,7 @@ export function registerMemoryRpcs(options: {
     if (!scheduler) {
       return {
         ok: false,
-        summary: "定时任务调度器尚未初始化。",
+        summary: "Maintenance scheduler is not initialized.",
         status: null,
       };
     }

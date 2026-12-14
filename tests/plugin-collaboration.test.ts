@@ -1821,7 +1821,7 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     expect(runResult.ok).toBe(true);
     expect(launchedConfigs).toEqual(["codex/gpt-6.2-astra"]);
     expect(runResult.summary).toContain("codex/gpt-6.2-astra");
-    expect(runResult.summary).toContain("合并 2 条为 1 条");
+    expect(runResult.summary).toContain("merged 2 into 1");
 
     const statuses = scheduler.getStatuses();
     expect(statuses.find((s) => s.id === "sched-custom-codex")?.lastError).toBeNull();
@@ -2264,5 +2264,73 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     const peerService = new MemoryService({ store: new MemoryStore({ homeDir }) });
     await peerService.beginWorkspaceArchiveAsync("ws-cross-proc");
     expect(service.isWorkspaceArchived("ws-cross-proc")).toBe(true);
+  });
+
+  it("expires temporary agent workspace notes on archive while promoting decisions, helpful notes, and high-importance items, and tracks lastExtractedAt only for agent saves", () => {
+    const homeDir = createTempHome("pmem-archive-promote-");
+    const store = new MemoryStore({ homeDir });
+    const service = new MemoryService({ store });
+
+    // Manual UI saves must NOT bump lastExtractedAt
+    service.update({
+      createDetail: {
+        title: "Manual UI note",
+        content: "Created from UI",
+        category: "fact",
+        keywords: [],
+        scope: { type: "global" },
+        origin: "explicit",
+        sourceAgentId: "user-ui",
+      },
+    });
+    expect(service.getState().lastExtractedAt).toBeNull();
+
+    const ctx = { agentId: "agent-ws", workspaceId: "ws-promo", projectId: "prj-promo" };
+    const tempNote = service.saveAgentMemory(ctx, {
+      title: "Temporary staging flag",
+      content: "Debug flag enabled on staging",
+      category: "fact",
+      keywords: ["staging"],
+      scope: { type: "workspace", id: "ws-promo" },
+      importance: 0.75,
+    });
+    const helpfulNote = service.saveAgentMemory(ctx, {
+      title: "Helpful finding",
+      content: "Useful investigation note",
+      category: "fact",
+      keywords: ["finding"],
+      scope: { type: "workspace", id: "ws-promo" },
+      importance: 0.7,
+    });
+    service.update({ feedback: { id: helpfulNote.id, value: "helpful" } });
+
+    const decisionNote = service.saveAgentMemory(ctx, {
+      title: "Architecture decision",
+      content: "Keep zero runtime deps",
+      category: "decision",
+      keywords: ["arch"],
+      scope: { type: "workspace", id: "ws-promo" },
+      importance: 0.7,
+    });
+    const highImpNote = service.saveAgentMemory(ctx, {
+      title: "Critical invariant",
+      content: "Never bypass catalog lock",
+      category: "procedure",
+      keywords: ["lock"],
+      scope: { type: "workspace", id: "ws-promo" },
+      importance: 0.85,
+    });
+
+    expect(service.getState().lastExtractedAt).not.toBeNull();
+
+    const archived = service.archiveWorkspaceMemories("ws-promo", "prj-promo", true);
+    expect(archived.expiredCount).toBe(1);
+    expect(archived.promotedTitles).toHaveLength(3);
+
+    const byId = new Map(archived.state.details.map((d) => [d.id, d]));
+    expect(byId.get(tempNote.id)?.status).toBe("expired");
+    expect(byId.get(helpfulNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
+    expect(byId.get(decisionNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
+    expect(byId.get(highImpNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
   });
 });

@@ -155,7 +155,7 @@ paseo plugin remove personal-memory
 | 工作区 **Shared Memory** 面板 | 实时查看当前工作区协作记忆与所属项目记忆，支持一键将高价值工作区记忆晋升为项目记忆 |
 | 对话输入框 **共享记忆模式** 选择器 | 按会话独立切换：`记忆: 开启`（读写 + 自动提取）、`记忆: 只读`（只读零写盘）、`记忆: 关闭`（不加载不写入） |
 | 命令面板（`Cmd+K` / `Ctrl+K`） | 快速打开 `Open Personal Memory` 或 `Open Workspace Shared Memory` |
-| `Settings > Plugins > Personal Memory` | 配置加密开关、自动提取、保留周期、归档晋升、时间线提示与可选本机提取模型 |
+| `Settings > Plugins > Personal Memory` | 配置加密开关、自动实时整理、保留周期、归档晋升、时间线提示与多定时整理任务 |
 
 ### 2. 斜杠命令（在 Agent 输入框输入）
 
@@ -180,9 +180,8 @@ paseo plugin remove personal-memory
 - **`global`（全局）**：跨项目通用的个人偏好与沟通习惯（例如“回复默认使用简体中文并保持简洁”）。默认提取器会主动拦截“全局变量 / 本服务接口”等仓库规则，防止污染全局记忆。
 - **`project`（项目）**：绑定到 Paseo 注册项目 ID 的长期技术栈、代码规范与架构决策，同项目下所有工作区共享。
 - **`workspace`（工作区）**：当前任务下主 Agent 与 Subagent 的临时协作笔记与中间结论。
-- **归档晋升**：当开启 `promoteWorkspaceOnArchive` 且工作区被归档时，满足以下任一条件的 `workspace` 记忆会自动晋升到所属 `project` 作用域，其余条目自动标记为 `expired`：
+- **归档晋升**：当开启 `promoteWorkspaceOnArchive` 且工作区被归档时，满足以下任一条件的 `workspace` 记忆会自动晋升到所属 `project` 作用域，其余临时协作笔记自动标记为 `expired`：
   - 分类为 `decision`
-  - 显式写入（`origin === "explicit"`，如通过 `memory_save` 或手动创建）
   - 被标记过“有用”（`helpfulCount > 0`）
   - 重要度 `importance >= 0.8`
 
@@ -236,7 +235,7 @@ paseo plugin remove personal-memory
 # 安装开发与测试依赖
 npm install
 
-# 运行类型检查、全量单元测试（28 个用例）与 npm 打包清单检查
+# 运行类型检查、全量单元测试与 npm 打包清单检查
 npm run verify
 
 # 按本地目录挂载到本机 Paseo 进行开发调试（请勿直接修改 ~/.paseo/plugins/ 托管目录）

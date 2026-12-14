@@ -2,9 +2,10 @@ import {
   type PluginTimelineItemProps,
   useComposer,
   useRpc,
+  useTranslation,
 } from "@getpaseo/plugin/client";
 import { Icon, Select, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { Text, View } from "react-native";
 import { setComposerModeRpc, type MemoryTimelineNotice } from "../shared/contracts";
 import type { MemoryMode } from "../shared/memory-types";
@@ -13,6 +14,7 @@ import {
   MEMORY_LOOKUP_METADATA_PREFIX,
   MEMORY_MODE_METADATA_KEY,
 } from "../shared/settings";
+import { memoryTranslations } from "./i18n";
 
 const slashToastListeners = new Set<(event: { id: number; message: string }) => void>();
 let slashToastSeq = 0;
@@ -30,36 +32,36 @@ function createLookupNonce(): string {
   return `pmem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-const MODE_OPTIONS: readonly {
-  value: MemoryMode;
-  label: string;
-  description: string;
-}[] = [
-  {
-    value: "on",
-    label: "记忆: 开启",
-    description: "读写共享记忆，主 Agent 轮后自动提取",
-  },
-  {
-    value: "read-only",
-    label: "记忆: 只读",
-    description: "仅读取共享记忆，跳过自动提取与保存",
-  },
-  {
-    value: "off",
-    label: "记忆: 关闭",
-    description: "本会话不加载也不写入任何记忆",
-  },
-];
-
 export function MemoryComposerControl() {
   const composer = useComposer();
   const setComposerMode = useRpc(setComposerModeRpc);
   const toast = useToast();
+  const { t } = useTranslation(memoryTranslations);
   const pendingChainRef = useRef(Promise.resolve());
   const raw = composer.agent.metadata[MEMORY_MODE_METADATA_KEY];
   const currentMode: MemoryMode =
     raw === "read-only" || raw === "off" || raw === "on" ? raw : "on";
+
+  const modeOptions = useMemo(
+    (): readonly { value: MemoryMode; label: string; description: string }[] => [
+      {
+        value: "on",
+        label: t("composer.modeOnLabel"),
+        description: t("composer.modeOnDesc"),
+      },
+      {
+        value: "read-only",
+        label: t("composer.modeReadOnlyLabel"),
+        description: t("composer.modeReadOnlyDesc"),
+      },
+      {
+        value: "off",
+        label: t("composer.modeOffLabel"),
+        description: t("composer.modeOffDesc"),
+      },
+    ],
+    [t],
+  );
 
   useEffect(() => {
     const onFeedback = (ev: { id: number; message: string }) => {
@@ -98,7 +100,7 @@ export function MemoryComposerControl() {
         });
         await setComposerMode({ lookupNonce, mode: value });
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "切换共享记忆模式失败");
+        toast.error(err instanceof Error ? err.message : t("composer.modeSwitchFailed"));
       }
     };
 
@@ -111,10 +113,10 @@ export function MemoryComposerControl() {
 
   return (
     <Select
-      title="共享记忆模式"
+      title={t("composer.modeTitle")}
       icon="Brain"
       value={currentMode}
-      options={MODE_OPTIONS}
+      options={modeOptions}
       onValueChange={({ value }) => {
         enqueueModeChange(value);
       }}

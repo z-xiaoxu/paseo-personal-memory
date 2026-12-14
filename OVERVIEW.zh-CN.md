@@ -13,7 +13,7 @@
 - 实时自整理：由当前对话的主 Agent 在对话中自动识别长期偏好、规范与决策并调用 `memory_save` / `memory_feedback` 落盘（辅以轮后显式“请记住”口令兜底），零额外后台模型调用。
 - 多定时整理与加权 LRU 淘汰：支持在设置页配置多个独立的周期性定时任务。可运行零模型开销的「多维加权 LRU 淘汰 + 物理磁盘 GC」（综合最近被查询/读取时间、累计查询频次、显式/自动来源、反馈与重要度控制活跃容量上限，并物理删除超期历史 `.md` 文件与孤儿索引），也可为定时合并任务单独指定使用哪个 Paseo Agent Provider 与具体模型定期去重合并碎片记忆。
 
-Subagent 与后台 Helper 不执行轮后自动提取，需通过 `memory_save` 主动将关键结论写入 `workspace` 或 `project` 作用域供同工作区协作者共享。工作区归档时，高价值决策、显式保存与被标记为有用的条目可自动晋升至所属项目记忆，其余临时笔记自动过期。
+Subagent 与后台 Helper 不执行轮后自动提取，需通过 `memory_save` 主动将关键结论写入 `workspace` 或 `project` 作用域供同工作区协作者共享。工作区归档时，高价值决策、被标记为有用或高重要度（`importance >= 0.8`）的条目可自动晋升至所属项目记忆，其余临时协作笔记自动过期。
 
 ## 配置说明
 
@@ -27,4 +27,4 @@ Subagent 与后台 Helper 不执行轮后自动提取，需通过 `memory_save` 
 - 注册 `workspace.create.after`、`workspace.archive.after`、`agent.create.after`、`agent.open.before`、`agent.turn.before`、`agent.turn.after`、`agent.close.after` 与 `agent.archive.after` 生命周期钩子。
 - 为 Agent 提供搜索、读取、写入工具，并仅对主 Agent 开放反馈与遗忘工具；在可写 `on` 模式下记录检索与读取频次以驱动多维 LRU 保活。
 - 提供跨端原生的侧边栏 Memory 管理页、工作区 Shared Memory 面板、输入框记忆模式选择器、`/memory` 斜杠命令与插件设置页。
-- 所有记忆数据严格保存在本机磁盘，不连接任何第三方记忆云服务；可选的后台整理与定时合并仅通过用户在本机 Paseo 已配置的 Agent Provider 执行。
+- 所有记忆文件严格保存在本机磁盘，不连接任何第三方记忆云服务。注意：注入会话的系统提示、记忆工具返回值（`memory_search` / `memory_read`）以及可选定时合并任务的提示词，会发送给你在 Paseo 中配置并使用的 AI Agent Provider。

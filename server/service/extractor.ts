@@ -1,6 +1,6 @@
 import http from "node:http";
 import https from "node:https";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../paseo-types";
 import { z } from "zod";
 import {
   ExtractedMemoryResponseSchema,

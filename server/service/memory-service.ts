@@ -1042,7 +1042,6 @@ export class MemoryService {
       for (const detail of wsDetails) {
         const isHighValue =
           detail.category === "decision" ||
-          detail.origin === "explicit" ||
           detail.helpfulCount > 0 ||
           detail.importance >= 0.8;
 

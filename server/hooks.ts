@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
+import { PARENT_AGENT_ID_LABEL, type PaseoApi } from "./paseo-types";
 import {
   MEMORY_TIMELINE_KIND,
   MEMORY_TIMELINE_VERSION,

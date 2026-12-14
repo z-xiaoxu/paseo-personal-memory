@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../paseo-types";
 import type { MemoryScheduleStatusItem } from "../../shared/contracts";
 import type { MemoryDetail, MemoryScope } from "../../shared/memory-types";
 import type { MemoryScheduleTask } from "../../shared/settings";
@@ -74,7 +74,7 @@ export class MemoryScheduleRunner {
             this.statuses.set(runningId, {
               ...prev,
               running: false,
-              lastSummary: "定时任务已暂停并中断当前执行。",
+              lastSummary: "Schedule paused and active run aborted.",
               lastError: null,
             });
           }
@@ -238,7 +238,7 @@ export class MemoryScheduleRunner {
     if (this.stopped) {
       return {
         ok: false,
-        summary: "定时任务调度器已停止。",
+        summary: "Maintenance scheduler is stopped.",
         status: null,
       };
     }
@@ -247,7 +247,7 @@ export class MemoryScheduleRunner {
     if (!sched) {
       return {
         ok: false,
-        summary: `未找到定时任务 "${scheduleId}"（请先保存配置）。`,
+        summary: `Schedule "${scheduleId}" not found (save settings first).`,
         status: null,
       };
     }
@@ -256,7 +256,7 @@ export class MemoryScheduleRunner {
     if (trigger === "timer" && !sched.enabled) {
       return {
         ok: false,
-        summary: `定时任务「${sched.name}」已暂停。`,
+        summary: `Schedule "${sched.name}" is paused.`,
         status: this.statuses.get(sched.id) ?? null,
       };
     }
@@ -265,14 +265,14 @@ export class MemoryScheduleRunner {
     if (currentStatus?.running || this.inFlightRuns.has(sched.id)) {
       return {
         ok: false,
-        summary: `定时任务「${sched.name}」正在执行中。`,
+        summary: `Schedule "${sched.name}" is already running.`,
         status: currentStatus ?? null,
       };
     }
 
     const initialState = this.service.getState();
     if (!initialState.settings.enabled) {
-      const skippedSummary = "共享记忆总开关已关闭，已跳过本次维护（零写盘）。";
+      const skippedSummary = "Shared memory is globally disabled; skipped maintenance (zero disk writes).";
       const skippedStatus: MemoryScheduleStatusItem = {
         id: sched.id,
         running: false,
@@ -340,7 +340,7 @@ export class MemoryScheduleRunner {
               this.nextDueAtMs.set(sched.id, Date.now() + PASEO_UNREADY_RETRY_MS);
               this.rearmWakeTimer();
             }
-            throw new Error("当前尚未连接到 Paseo 宿主接口，暂无法启动后台整理 Agent。");
+            throw new Error("Paseo host API is unavailable; cannot launch background compaction agent.");
           }
 
           const latestSchedForModel =
@@ -354,7 +354,7 @@ export class MemoryScheduleRunner {
 
           for (const candidateScope of enabledScopes) {
             if (controller.signal.aborted || this.stopped) {
-              throw new Error("定时任务已取消。");
+              throw new Error("Schedule canceled.");
             }
 
             // Re-read LIVE state, global enablement, scopePolicies, workspace archive epoch, and active items RIGHT BEFORE calling the model!
@@ -416,7 +416,7 @@ export class MemoryScheduleRunner {
               signal: controller.signal,
             });
             if (controller.signal.aborted || this.stopped) {
-              throw new Error("定时任务已取消。");
+              throw new Error("Schedule canceled.");
             }
             const safeMerges = merges.filter(
               (m) =>
@@ -442,7 +442,7 @@ export class MemoryScheduleRunner {
       }
 
       if (controller.signal.aborted || this.stopped) {
-        throw new Error("定时任务已取消。");
+        throw new Error("Schedule canceled.");
       }
 
       const consolidated = await this.service.enqueueWrite(() =>
@@ -450,7 +450,7 @@ export class MemoryScheduleRunner {
       );
 
       if (controller.signal.aborted || this.stopped) {
-        throw new Error("定时任务已取消。");
+        throw new Error("Schedule canceled.");
       }
 
       const runFinishedIso = new Date().toISOString();
@@ -463,7 +463,7 @@ export class MemoryScheduleRunner {
       }
 
       if (controller.signal.aborted || this.stopped) {
-        throw new Error("定时任务已取消。");
+        throw new Error("Schedule canceled.");
       }
 
       // Use the LATEST configured `intervalHours` in case the user edited the schedule while it was running!
@@ -478,20 +478,20 @@ export class MemoryScheduleRunner {
       const parts: string[] = [];
       if (sched.kind === "agent-compact") {
         const longNote =
-          skippedLongCountTotal > 0 ? `（跳过超长条目 ${skippedLongCountTotal} 条）` : "";
+          skippedLongCountTotal > 0 ? ` (skipped ${skippedLongCountTotal} oversized)` : "";
         parts.push(
           mergedGroups > 0
-            ? `Agent (${usedModelLabel}) 合并 ${supersededCount} 条为 ${mergedGroups} 条${longNote}`
+            ? `Agent (${usedModelLabel}) merged ${supersededCount} into ${mergedGroups}${longNote}`
             : usedModelLabel
-              ? `Agent (${usedModelLabel}) 检查当前批次无冗余项${longNote}`
-              : `各作用域可合并活跃记忆不足 4 条（跳过模型调用）${longNote}`,
+              ? `Agent (${usedModelLabel}) found no duplicates in current batch${longNote}`
+              : `Fewer than 4 compactable memories per scope (skipped LLM call)${longNote}`,
         );
       }
       parts.push(
-        `闲置过期 ${consolidated.expiredCount} 条 · LRU 淘汰 ${consolidated.evictedCount} 条 · 物理清理 ${consolidated.purgedCount} 条 · 清理旧索引 ${consolidated.prunedIndexesCount} 个`,
+        `Expired ${consolidated.expiredCount} · LRU-evicted ${consolidated.evictedCount} · Purged ${consolidated.purgedCount} · Pruned ${consolidated.prunedIndexesCount} indexes`,
       );
 
-      const summary = parts.join("；");
+      const summary = parts.join("; ");
       const doneStatus: MemoryScheduleStatusItem = {
         id: sched.id,
         running: false,
@@ -524,7 +524,7 @@ export class MemoryScheduleRunner {
                 id: sched.id,
                 running: false,
                 lastRunAt: cur?.lastRunAt ?? null,
-                lastSummary: cur?.lastSummary ?? "定时任务已取消。",
+                lastSummary: cur?.lastSummary ?? "Schedule canceled.",
                 lastError: null,
               }
             : errStatus,

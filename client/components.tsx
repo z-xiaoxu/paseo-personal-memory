@@ -4,6 +4,7 @@ import {
   type WorkspaceRef,
   useProject,
   useProjects,
+  useTranslation,
   useWorkspace,
   useWorkspaces,
 } from "@getpaseo/plugin/client";
@@ -18,25 +19,30 @@ import type {
   MemoryScope,
   MemoryScopeType,
 } from "../shared/memory-types";
+import { memoryTranslations } from "./i18n";
 
-export const MEMORY_CATEGORIES: readonly { value: MemoryCategory; label: string }[] = [
-  { value: "preference", label: "偏好" },
-  { value: "project", label: "项目" },
-  { value: "decision", label: "决策" },
-  { value: "procedure", label: "流程" },
-  { value: "fact", label: "事实" },
-  { value: "other", label: "其他" },
+export const MEMORY_CATEGORY_VALUES: readonly MemoryCategory[] = [
+  "preference",
+  "project",
+  "decision",
+  "procedure",
+  "fact",
+  "other",
 ];
 
-export function formatScopeLabel(scope: MemoryScope): string {
-  if (scope.type === "global") return "全局";
-  if (scope.type === "project") return `项目: ${scope.id ?? ""}`;
-  if (scope.type === "workspace") return `工作区: ${(scope.id ?? "").slice(0, 12)}`;
-  return `角色: ${scope.id ?? ""}`;
+type TranslateFn = ReturnType<typeof useTranslation<typeof memoryTranslations.resources.en>>["t"];
+
+export function formatScopeLabel(scope: MemoryScope, t: TranslateFn): string {
+  if (scope.type === "global") return t("scope.global");
+  if (scope.type === "project") return t("scope.projectWithId", { id: scope.id ?? "" });
+  if (scope.type === "workspace") {
+    return t("scope.workspaceWithId", { id: (scope.id ?? "").slice(0, 12) });
+  }
+  return t("scope.assistantWithId", { id: scope.id ?? "" });
 }
 
-export function formatCategoryLabel(category: MemoryCategory): string {
-  return MEMORY_CATEGORIES.find((item) => item.value === category)?.label ?? category;
+export function formatCategoryLabel(category: MemoryCategory, t: TranslateFn): string {
+  return t(`category.${category}`);
 }
 
 export function ActionButton({
@@ -147,6 +153,7 @@ export function MemoryCard({
   onPromoteToProject?: (detail: MemoryDetail) => void;
   canPromoteToProject?: boolean;
 }) {
+  const { t } = useTranslation(memoryTranslations);
   const statusTone =
     detail.status === "active"
       ? "success"
@@ -180,14 +187,14 @@ export function MemoryCard({
             {detail.title}
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <Badge label={formatScopeLabel(detail.scope)} tone="accent" theme={theme} />
-            <Badge label={formatCategoryLabel(detail.category)} theme={theme} />
+            <Badge label={formatScopeLabel(detail.scope, t)} tone="accent" theme={theme} />
+            <Badge label={formatCategoryLabel(detail.category, t)} theme={theme} />
             <Badge
-              label={detail.origin === "explicit" ? "显式写入" : "自动提取"}
+              label={detail.origin === "explicit" ? t("origin.explicit") : t("origin.automatic")}
               theme={theme}
             />
             {detail.status !== "active" ? (
-              <Badge label={detail.status} tone={statusTone} theme={theme} />
+              <Badge label={t(`status.${detail.status}`)} tone={statusTone} theme={theme} />
             ) : null}
           </View>
         </View>
@@ -216,14 +223,17 @@ export function MemoryCard({
         }}
       >
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          来源: {detail.sourceAgentIds.slice(0, 2).join(", ")} · 引用 {detail.useCount} 次 · 👍{" "}
-          {detail.helpfulCount}
+          {t("card.meta", {
+            sources: detail.sourceAgentIds.slice(0, 2).join(", "),
+            uses: detail.useCount,
+            helpful: detail.helpfulCount,
+          })}
         </Text>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           {canPromoteToProject && onPromoteToProject ? (
             <ActionButton
-              label="晋升到项目"
+              label={t("card.promoteToProject")}
               icon="ArrowUpRight"
               tone="primary"
               theme={theme}
@@ -233,13 +243,13 @@ export function MemoryCard({
           {onFeedback && detail.status === "active" ? (
             <>
               <ActionButton
-                label="有用"
+                label={t("card.helpful")}
                 icon="ThumbsUp"
                 theme={theme}
                 onPress={() => onFeedback(detail.id, "helpful")}
               />
               <ActionButton
-                label="过时"
+                label={t("card.outdated")}
                 icon="Clock"
                 theme={theme}
                 onPress={() => onFeedback(detail.id, "outdated")}
@@ -248,7 +258,7 @@ export function MemoryCard({
           ) : null}
           {onEdit ? (
             <ActionButton
-              label="编辑"
+              label={t("common.edit")}
               icon="Pencil"
               theme={theme}
               onPress={() => onEdit(detail)}
@@ -256,7 +266,7 @@ export function MemoryCard({
           ) : null}
           {onDelete ? (
             <ActionButton
-              label="删除"
+              label={t("common.delete")}
               icon="Trash2"
               tone="danger"
               theme={theme}
@@ -347,6 +357,7 @@ export function MemoryEditorModal({
   submitting: boolean;
   onSubmit: (value: MemoryEditorValue) => void;
 }) {
+  const { t } = useTranslation(memoryTranslations);
   const allProjectRefs = useProjects();
   const allWorkspaceRefs = useWorkspaces();
   const projectRefs = useMemo(
@@ -416,17 +427,17 @@ export function MemoryEditorModal({
     extraProjectIds.includes(scopeId);
 
   const scopeOptions: Array<{ type: MemoryScopeType; label: string; presetId?: string }> = [
-    { type: "global", label: "全局" },
+    { type: "global", label: t("scope.global") },
     {
       type: "project",
-      label: "项目",
+      label: t("scope.project"),
       presetId: presetProjectId,
     },
     ...(workspaceRefs.length > 0 || extraWorkspaceIds.length > 0
       ? [
           {
             type: "workspace" as const,
-            label: "工作区",
+            label: t("scope.workspace"),
             presetId: presetWorkspaceId,
           },
         ]
@@ -435,7 +446,7 @@ export function MemoryEditorModal({
       ? [
           {
             type: "assistant" as const,
-            label: "角色",
+            label: t("scope.assistant"),
             presetId: initial.scope.id,
           },
         ]
@@ -475,18 +486,20 @@ export function MemoryEditorModal({
 
   return (
     <Modal
-      title={initial ? "编辑记忆" : "新增共享记忆"}
+      title={initial ? t("editor.editTitle") : t("editor.createTitle")}
       open={open}
       onOpenChange={onOpenChange}
     >
       <Modal.Content>
         <View style={{ gap: 12 }}>
           <View style={{ gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>标题</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {t("editor.titleLabel")}
+            </Text>
             <TextInput
               value={title}
               onChangeText={setTitle}
-              placeholder="例如：代码提交前必须跑 typecheck"
+              placeholder={t("editor.titlePlaceholder")}
               placeholderTextColor={theme.colors.foregroundMuted}
               style={{
                 color: theme.colors.foreground,
@@ -502,7 +515,9 @@ export function MemoryEditorModal({
           </View>
 
           <View style={{ gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>作用域</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {t("editor.scopeLabel")}
+            </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {scopeOptions.map((opt) => {
                 const selected = scopeType === opt.type;
@@ -524,7 +539,7 @@ export function MemoryEditorModal({
               projectRefs.length > 0 || extraProjectIds.length > 0 ? (
                 <View style={{ gap: 6, paddingTop: 2 }}>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    选择 Paseo 已注册项目（与 Agent 查询的项目标识严格一致）：
+                    {t("editor.selectProjectHint")}
                   </Text>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                     {projectRefs.map((ref) => (
@@ -549,14 +564,14 @@ export function MemoryEditorModal({
                 </View>
               ) : (
                 <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
-                  当前宿主暂无已注册的 Paseo 项目，请先在 Paseo 中关联项目，或改选全局作用域。
+                  {t("editor.noProjectWarning")}
                 </Text>
               )
             ) : null}
             {scopeType === "workspace" ? (
               <View style={{ gap: 6, paddingTop: 2 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                  选择目标工作区：
+                  {t("editor.selectWorkspaceHint")}
                 </Text>
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   {workspaceRefs.map((ref) => (
@@ -583,15 +598,17 @@ export function MemoryEditorModal({
           </View>
 
           <View style={{ gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>分类</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {t("editor.categoryLabel")}
+            </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {MEMORY_CATEGORIES.map((item) => (
+              {MEMORY_CATEGORY_VALUES.map((item) => (
                 <ActionButton
-                  key={item.value}
-                  label={item.label}
-                  tone={category === item.value ? "primary" : "default"}
+                  key={item}
+                  label={formatCategoryLabel(item, t)}
+                  tone={category === item ? "primary" : "default"}
                   theme={theme}
-                  onPress={() => setCategory(item.value)}
+                  onPress={() => setCategory(item)}
                 />
               ))}
             </View>
@@ -599,7 +616,7 @@ export function MemoryEditorModal({
 
           <View style={{ gap: 6 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              关键词（逗号分隔，可选）
+              {t("editor.keywordsLabel")}
             </Text>
             <TextInput
               value={keywordsText}
@@ -620,13 +637,15 @@ export function MemoryEditorModal({
           </View>
 
           <View style={{ gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>正文内容</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {t("editor.contentLabel")}
+            </Text>
             <TextInput
               value={content}
               onChangeText={setContent}
               multiline
               numberOfLines={6}
-              placeholder="简洁、事实化的记忆内容（密钥与令牌会自动拦截）"
+              placeholder={t("editor.contentPlaceholder")}
               placeholderTextColor={theme.colors.foregroundMuted}
               style={{
                 color: theme.colors.foreground,
@@ -645,12 +664,12 @@ export function MemoryEditorModal({
 
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
             <ActionButton
-              label="取消"
+              label={t("common.cancel")}
               theme={theme}
               onPress={() => onOpenChange(false)}
             />
             <ActionButton
-              label={submitting ? "保存中..." : "保存"}
+              label={submitting ? t("common.saving") : t("common.save")}
               tone="primary"
               disabled={submitting || !title.trim() || !content.trim() || !isScopeValid}
               theme={theme}

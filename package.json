@@ -1,7 +1,7 @@
 {
   "name": "paseo-personal-memory",
   "version": "0.2.0",
-  "description": "Local-only shared hierarchical memory plugin for Paseo multi-agent collaboration.",
+  "description": "Local-only shared hierarchical memory plugin for Paseo multi-agent collaboration with optional AES-256-GCM encryption.",
   "type": "module",
   "license": "MIT",
   "author": "z-xiaoxu (https://github.com/z-xiaoxu)",
@@ -44,9 +44,6 @@
     "pack:check": "npm pack --dry-run",
     "verify": "npm run typecheck && npm test && npm run pack:check"
   },
-  "dependencies": {
-    "zod": "^4.4.3"
-  },
   "devDependencies": {
     "@getpaseo/plugin": "0.17.6",
     "@getpaseo/protocol": "0.17.6",
@@ -56,6 +53,7 @@
     "react": "19.1.0",
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
-    "vitest": "^3.0.5"
+    "vitest": "^3.0.5",
+    "zod": "^4.4.3"
   }
 }

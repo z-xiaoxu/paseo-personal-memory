@@ -1045,6 +1045,16 @@ export class MemoryStore {
           };
           this.writeDetailContent(id, cleanContent, this.catalog.settings.encryptAtRest);
           this.catalog.details.push(detail);
+          const sourceId = parsed.sourceAgentId.trim();
+          if (
+            sourceId !== "user" &&
+            sourceId !== "user-ui" &&
+            sourceId !== "workspace-panel" &&
+            sourceId !== "manual"
+          ) {
+            this.catalog.lastExtractedAt = ts;
+            this.catalog.lastExtractionError = null;
+          }
           if (scope.type === "global") this.refreshSummaryIndex();
         }
 

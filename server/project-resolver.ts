@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types";
 
 /**
  * Resolves Paseo's authoritative `workspace.projectId` strictly from daemon host records:
