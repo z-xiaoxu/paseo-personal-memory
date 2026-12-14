@@ -2,13 +2,21 @@
   "id": "personal-memory",
   "name": "Personal Memory",
   "description": "Local-only shared hierarchical memory plugin for Paseo multi-agent collaboration with optional AES-256-GCM encryption.",
+  "media": [
+    "assets/memory-screen-en.png",
+    "assets/workspace-panel-en.png",
+    "assets/settings-screen-en.png"
+  ],
   "translations": {
     "zh-CN": {
       "name": "个人共享记忆",
-      "description": "纯本地多 Agent 分层共享记忆插件，主 Agent 自动沉淀、Subagent 主动共享，支持 AES-256-GCM 静态加密。"
+      "description": "纯本地多 Agent 分层共享记忆插件，主 Agent 自动沉淀、Subagent 主动共享，支持 AES-256-GCM 静态加密。",
+      "media": [
+        "assets/memory-screen-zh-CN.png",
+        "assets/settings-screen-zh-CN.png"
+      ]
     }
   },
-  "media": [],
   "requirements": {
     "paseo": ">=0.17.6"
   }
