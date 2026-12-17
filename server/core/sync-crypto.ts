@@ -10,6 +10,7 @@ import { z } from "zod";
 import {
   ensurePrivateRootDir,
   readPrivateFileUtf8Sync,
+  resolvePrivateRootDirReadOnly,
   writePrivateFileAtomicSync,
 } from "./private-files";
 
@@ -59,7 +60,7 @@ export class HostSyncKeyStore {
   private readonly keyPath: string;
 
   constructor(homeDir: string) {
-    this.rootDir = path.resolve(homeDir);
+    this.rootDir = resolvePrivateRootDirReadOnly(homeDir);
     this.keyPath = path.join(this.rootDir, SYNC_KEY_FILENAME);
   }
 

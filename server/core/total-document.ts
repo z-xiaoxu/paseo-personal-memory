@@ -32,14 +32,16 @@ export function summarizeMemoryContent(content: string): string {
 
 function canonicalizeWithExistingParent(targetPath: string): string {
   const resolved = path.resolve(targetPath);
-  if (existsSync(resolved)) {
-    return realpathSync(resolved);
+  const trailingSegments: string[] = [];
+  let cursor = resolved;
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    trailingSegments.unshift(path.basename(cursor));
+    cursor = parent;
   }
-  const parent = path.dirname(resolved);
-  if (existsSync(parent)) {
-    return path.join(realpathSync(parent), path.basename(resolved));
-  }
-  return resolved;
+  const baseCanonical = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return path.join(baseCanonical, ...trailingSegments);
 }
 
 export function relativeMemoryDocumentPath(input: {
