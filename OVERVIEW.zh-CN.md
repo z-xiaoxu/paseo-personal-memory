@@ -19,7 +19,7 @@ Subagent 与后台 Helper 不执行轮后自动提取，需通过 `memory_save` 
 
 无需外部数据库、第三方云存储或额外本地模型服务。插件运行在本机 Paseo 守护进程中，支持 macOS、Linux 与 Windows，要求 Paseo 0.17.6 及以上版本。
 
-可在「设置 > 插件 > Personal Memory」中随时调整：多个定时整理任务（独立周期、任务类型、执行 Agent Provider 与具体模型）、可选的跨主机点对点定时同步（默认关闭，支持总开关与定时开关、默认每 4 小时自动同步、一键立即同步、127.0.0.1/内网接收端监听与 `~/.personal-memory/sync.key` 32 字节配对密钥）、活跃记忆容量上限与物理清理宽限天数、AES-256-GCM 静态加密以及工作区归档晋升策略。
+打开「设置 > 插件 > Personal Memory」，在「设备同步」中配对、验证连接和预览可发送的记忆数量。同步默认关闭，一台发起即可双向合并，可手动执行或设置自动同步，默认间隔 4 小时。「自动整理」可设置本机清理、历史保留时间和智能合并。建议只在一台设备上合并共享记忆，默认由接收方处理。
 
 ## 能力与限制
 
@@ -27,5 +27,5 @@ Subagent 与后台 Helper 不执行轮后自动提取，需通过 `memory_save` 
 - 注册 `workspace.create.after`、`workspace.archive.after`、`agent.create.after`、`agent.open.before`、`agent.turn.before`、`agent.turn.after`、`agent.close.after` 与 `agent.archive.after` 生命周期钩子。
 - 为 Agent 提供搜索、读取、写入工具，并仅对主 Agent 开放反馈与遗忘工具；在可写 `on` 模式下记录检索与读取频次以驱动多维 LRU 保活。
 - 提供跨端原生的侧边栏 Memory 管理页、工作区 Shared Memory 面板、输入框记忆模式选择器、`/memory` 斜杠命令与插件设置页。
-- 默认所有记忆文件仅保存在本机磁盘，不连接任何第三方记忆云服务。仅当你显式开启可选的「跨主机定时同步」后，插件才会通过你配置的内网/Tailscale 地址或 SSH 转发隧道，使用独立保存在 `~/.personal-memory/sync.key`（`0600` 权限）的 32 字节配对密钥以 AES-256-GCM 加密交换快照（仅同步 Global 与带 Git `remote:` 标识的 Project 记忆，自动排除 Workspace 与敏感记忆；接收端默认仅监听 `127.0.0.1`，禁止监听 `0.0.0.0`）。
+- 默认所有记忆文件仅保存在本机磁盘，不连接任何第三方记忆云服务。仅当你显式开启可选的「设备同步」后，插件才会通过你配置的内网/Tailscale 地址或 SSH 转发隧道，使用独立保存在 `~/.personal-memory/sync.key`（`0600` 权限）的 32 字节配对密钥以 AES-256-GCM 加密交换快照（仅同步 Global 与通过 Git 远程地址或手动关联的项目记忆，自动排除 Workspace 与敏感记忆；接收端默认仅监听 `127.0.0.1`，禁止监听 `0.0.0.0`）。
 - 注意：注入会话的系统提示、记忆工具返回值（`memory_search` / `memory_read`）、同步导入的共享记忆以及可选定时合并任务的提示词，会发送给你在 Paseo 中配置并使用的 AI Agent Provider。

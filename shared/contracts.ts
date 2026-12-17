@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { PeerUrlSchema } from "./settings";
 import {
   MemoryCategorySchema,
   MemoryCreateDetailInputSchema,
@@ -201,6 +202,8 @@ export const HostSyncRunStatsSchema = z.object({
   skippedAmbiguousProjects: z.number().int().nonnegative(),
   excludedSensitiveCount: z.number().int().nonnegative(),
   peerReplicaId: z.string().nullable(),
+  skippedLocalProjectMemories: z.number().int().nonnegative().optional(),
+  projectsUnavailable: z.boolean().optional(),
 });
 export type HostSyncRunStats = z.infer<typeof HostSyncRunStatsSchema>;
 
@@ -222,6 +225,7 @@ export const HostSyncStatusSchema = z.object({
   lastSummary: z.string().nullable(),
   lastError: z.string().nullable(),
   lastStats: HostSyncRunStatsSchema.nullable(),
+  peerStats: HostSyncRunStatsSchema.nullable().optional(),
   nextScheduledAt: z.string().nullable(),
   suggestedListenHosts: z.array(HostSyncSuggestedHostSchema).default([]),
 });
@@ -254,9 +258,51 @@ export function parseHostSyncImportInput(raw: string): {
   const params = new URLSearchParams(query);
   const key = (params.get("key") ?? "").trim();
   const rawUrl = (params.get("url") ?? "").trim();
-  const peerUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : null;
-  return { pairingKey: key, peerUrl };
+  if (
+    !key ||
+    !rawUrl ||
+    !PeerUrlSchema.safeParse(rawUrl).success ||
+    params.getAll("key").length !== 1 ||
+    params.getAll("url").length !== 1
+  ) {
+    throw new Error("Invalid pairing invitation.");
+  }
+  return { pairingKey: key, peerUrl: rawUrl };
 }
+
+export function inviteEndpoint(status?: HostSyncStatus): string | null {
+  if (!status?.enabled || !status.listening || status.listenError || !status.listenAddress)
+    return null;
+  const address = new URL(status.listenAddress);
+  if (/^(127\.|localhost$|\[::1\]$|::1$)/i.test(address.hostname)) return null;
+  return status.listenAddress;
+}
+
+export const SyncPreviewSchema = z.object({
+  globals: z.number().int().nonnegative(),
+  projects: z.number().int().nonnegative(),
+  active: z.number().int().nonnegative(),
+  projectTotal: z.number().int().nonnegative(),
+  sensitive: z.number().int().nonnegative(),
+  unavailable: z.boolean(),
+});
+export type SyncPreview = z.infer<typeof SyncPreviewSchema>;
+
+export const previewHostSyncRpc = defineRpc({
+  name: "memory.preview_host_sync",
+  input: z.object({ peer: z.boolean().default(false) }),
+  output: z.object({
+    local: SyncPreviewSchema,
+    peer: SyncPreviewSchema.optional(),
+    directories: z.array(z.object({ id: z.string(), name: z.string(), count: z.number() })),
+  }),
+});
+
+export const preparePairingRpc = defineRpc({
+  name: "memory.prepare_pairing",
+  input: z.object({ peerUrl: PeerUrlSchema, pairingKey: z.string().trim().min(1) }),
+  output: z.object({ ticket: z.string().uuid() }),
+});
 
 export const getHostSyncStatusRpc = defineRpc({
   name: "memory.get_host_sync_status",
@@ -269,17 +315,6 @@ export const generateHostSyncKeyRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     pairingKey: z.string(),
-    status: HostSyncStatusSchema,
-  }),
-});
-
-export const setHostSyncKeyRpc = defineRpc({
-  name: "memory.set_host_sync_key",
-  input: z.object({
-    pairingKey: z.string().trim().min(1),
-  }),
-  output: z.object({
-    ok: z.boolean(),
     status: HostSyncStatusSchema,
   }),
 });

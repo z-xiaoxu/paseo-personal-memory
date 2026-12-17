@@ -500,35 +500,23 @@ function formatZodIssueSummary(err: z.ZodError): string {
 }
 
 const CompactionMergeGroupSchema = z.object({
-  sourceIds: z.preprocess(
-    (val) => normalizeStringList(val, 10),
-    z.array(z.string().min(1)).min(2).max(10),
-  ),
-  title: z.preprocess(
-    (val) => (typeof val === "string" ? val.trim().slice(0, 120) : val),
-    z.string().min(1).max(120),
-  ),
+  sourceIds: z
+    .array(z.string().trim().min(1))
+    .min(2)
+    .max(10)
+    .refine((ids) => new Set(ids).size === ids.length, "Duplicate source IDs"),
+  title: z.string().trim().min(1).max(120),
   category: z.enum(["preference", "fact", "procedure", "decision", "project", "other"]),
-  content: z.preprocess(
-    (val) => (typeof val === "string" ? val.trim().slice(0, 6000) : val),
-    z.string().min(1).max(6000),
-  ),
+  content: z.string().trim().min(1).max(6000),
   keywords: z.preprocess(
     (val) => normalizeStringList(val, 12),
     z.array(z.string().min(1)).max(12).default([]),
   ),
-  importance: z.preprocess((val) => {
-    const num = typeof val === "number" ? val : Number(val);
-    if (!Number.isFinite(num)) return 0.8;
-    return Math.max(0, Math.min(1, num));
-  }, z.number().min(0).max(1).default(0.8)),
+  importance: z.number().min(0).max(1).default(0.8),
 });
 
 const CompactionResponseSchema = z.object({
-  merges: z.preprocess(
-    (val) => (Array.isArray(val) ? val.slice(0, 10) : []),
-    z.array(CompactionMergeGroupSchema).max(10).default([]),
-  ),
+  merges: z.array(CompactionMergeGroupSchema).max(10),
 });
 
 export type CompactionMergeGroup = z.infer<typeof CompactionResponseSchema>["merges"][number];
@@ -607,7 +595,7 @@ export async function runAgentScopeCompactionPrompt(options: {
     "2. Return {\"merges\": []} if all memories are already concise and distinct.",
     "3. Preserve ALL accurate facts, constraints, edge cases, and user preferences from every merged source memory without dropping details; keep the original language.",
     "4. CRITICAL: Do NOT call any tools, do NOT run shell commands, and do NOT read or modify files. Reply with ONLY the raw JSON object.",
-    "5. Keep `title` under 100 characters and `keywords` to at most 8 concise terms per merged group.",
+    "5. Use at most 10 groups and 10 source IDs per group. Limit titles to 100 characters, content to 6000 characters and keywords to 8 terms. Skip a group if preserving its facts would exceed these limits.",
   ].join("\n");
 
   const userLines = [
@@ -648,7 +636,7 @@ export async function runAgentScopeCompactionPrompt(options: {
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    const waitPromise = handle.waitForFinish(options.timeoutMs ?? 60_000);
+    const waitPromise = handle.waitForFinish(options.timeoutMs ?? 180_000);
     const finish = options.signal
       ? await Promise.race([
           waitPromise,
@@ -689,14 +677,20 @@ export async function runAgentScopeCompactionPrompt(options: {
         .join("\n")
         .trim();
     }
-    if (!rawText) return [];
+    if (!rawText) throw new Error("Empty compaction output.");
     const parsedResult = CompactionResponseSchema.safeParse(parseJsonFromModelText(rawText));
     if (!parsedResult.success) {
       throw new Error(formatZodIssueSummary(parsedResult.error));
     }
-    return parsedResult.data.merges.filter((group) =>
-      group.sourceIds.every((id) => candidateIds.has(id)),
-    );
+    const used = new Set<string>();
+    for (const group of parsedResult.data.merges) {
+      for (const id of group.sourceIds) {
+        if (!candidateIds.has(id) || used.has(id))
+          throw new Error("Invalid or reused compaction source ID.");
+        used.add(id);
+      }
+    }
+    return parsedResult.data.merges;
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
     await handle.archive().catch(() => undefined);

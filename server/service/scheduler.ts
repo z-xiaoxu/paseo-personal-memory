@@ -6,10 +6,7 @@ import type { MemoryDetail, MemoryScope } from "../../shared/memory-types";
 import type { MemoryScheduleTask } from "../../shared/settings";
 import { effectiveMemoryStatus, memoryScopeKey, normalizeMemoryScope } from "../core/model";
 import { describeMemoryScope, resolveScopePolicies } from "../core/policy";
-import {
-  containsSensitivePersonalData,
-  validateMemoryFieldsSafety,
-} from "../core/safety";
+import { isDetailShareableAcrossHosts } from "../core/sync-merge";
 import type { ExpectedCompactionSourceVersion } from "../core/store";
 import {
   resolvePaseoProviderSlashModel,
@@ -37,11 +34,14 @@ export class MemoryScheduleRunner {
   >();
   private readonly scopeBatchCursors = new Map<string, number>();
   private stopped = false;
+  private readonly skipScopes?: (paseo?: PaseoApi) => Promise<ReadonlySet<string>>;
 
   constructor(options: {
     service: MemoryService;
     getPaseo: () => PaseoApi | undefined;
+    skipScopes?: (paseo?: PaseoApi) => Promise<ReadonlySet<string>>;
   }) {
+    this.skipScopes = options.skipScopes;
     this.service = options.service;
     this.getPaseo = options.getPaseo;
   }
@@ -221,13 +221,7 @@ export class MemoryScheduleRunner {
     if (effectiveMemoryStatus(detail) !== "active") return false;
     if (detail.validUntil) return false;
     // Neither `"exclude"` nor `"manual-only"` permits sending sensitive personal memories to background compaction!
-    if (
-      detail.sensitive ||
-      containsSensitivePersonalData(`${detail.title}\n${detail.content}`)
-    ) {
-      return false;
-    }
-    return true;
+    return isDetailShareableAcrossHosts(detail);
   }
 
   async executeSchedule(
@@ -306,10 +300,12 @@ export class MemoryScheduleRunner {
         const paseo = overridePaseo ?? this.getPaseo();
 
         // Discover candidate distinct scopes enabled by `scopePolicies` without snapshotting stale memory bodies upfront
+        const skipped = await this.skipScopes?.(paseo);
         const rawScopeMap = new Map<string, MemoryScope>();
         for (const d of initialState.details) {
           if (!this.isDetailEligibleForAutoCompaction(d)) continue;
           const normScope = normalizeMemoryScope(d.scope);
+          if (skipped?.has(memoryScopeKey(normScope))) continue;
           if (normScope.type === "workspace" && this.service.isWorkspaceArchived(normScope.id)) {
             continue;
           }
@@ -418,17 +414,14 @@ export class MemoryScheduleRunner {
             if (controller.signal.aborted || this.stopped) {
               throw new Error("Schedule canceled.");
             }
-            const safeMerges = merges.filter(
-              (m) =>
-                validateMemoryFieldsSafety({
-                  title: m.title,
-                  content: m.content,
-                  keywords: m.keywords,
-                }).ok,
-            );
-            if (safeMerges.length > 0) {
+            if (merges.some((m) => !isDetailShareableAcrossHosts({ ...m, sensitive: false }))) {
+              throw new Error(
+                "Compaction output contains restricted data. Sources left unchanged.",
+              );
+            }
+            if (merges.length > 0) {
               const applied = await this.service.enqueueWrite(() =>
-                this.service.applyScheduledCompaction(candidateScope, safeMerges, {
+                this.service.applyScheduledCompaction(candidateScope, merges, {
                   expectedVersions,
                   expectedWorkspaceEpoch: liveWsEpoch,
                   signal: controller.signal,

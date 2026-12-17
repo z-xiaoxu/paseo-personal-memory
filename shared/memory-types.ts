@@ -92,12 +92,21 @@ export const HostSyncTombstoneSchema = z.object({
 });
 export type HostSyncTombstone = z.infer<typeof HostSyncTombstoneSchema>;
 
+// Unlike explicit deletions, retirement can be overridden by a later revision.
+export const HostSyncRetirementSchema = z.object({
+  syncOrigin: MemorySyncOriginSchema,
+  version: MemorySyncVersionSchema,
+  updatedAt: z.string(),
+});
+export type HostSyncRetirement = z.infer<typeof HostSyncRetirementSchema>;
+
 export const CatalogHostSyncStateSchema = z.object({
   replicaId: NonEmptyTrimmedString,
   clock: z.number().int().nonnegative().default(0),
   outboundSeq: z.number().int().nonnegative().default(0),
   peerMaxInboundSeq: z.record(z.string(), z.number().int().nonnegative()).default({}),
   deletionTombstones: z.record(z.string(), HostSyncTombstoneSchema).default({}),
+  retirements: z.record(z.string(), HostSyncRetirementSchema).default({}),
   localSuppressedVersions: z.record(z.string(), MemorySyncVersionSchema).default({}),
 });
 export type CatalogHostSyncState = z.infer<typeof CatalogHostSyncStateSchema>;
@@ -143,6 +152,7 @@ export const MemoryDetailSchema = z.object({
   scope: MemoryScopeSchema,
   origin: MemoryOriginSchema,
   status: MemoryStatusSchema,
+  locallyExpired: z.literal(true).optional(),
   importance: z.number().min(0).max(1),
   sourceRefs: z.array(MemorySourceRefSchema),
   validFrom: z.string().nullable(),

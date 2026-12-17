@@ -21,20 +21,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
-  formatHostSyncPairingInvite,
-  generateHostSyncKeyRpc,
-  getHostSyncStatusRpc,
   getScheduleStatusesRpc,
   getStateRpc,
   memoryChangesSubscription,
-  parseHostSyncImportInput,
-  runHostSyncNowRpc,
   runScheduleNowRpc,
-  setHostSyncKeyRpc,
   updateStoreSettingsRpc,
   type MemoryScheduleStatusItem,
 } from "../shared/contracts";
 import {
+  compactsSharedMemories,
   personalMemorySettings,
   type HostSyncSettings,
   type MemoryScheduleKind,
@@ -43,7 +38,7 @@ import {
 } from "../shared/settings";
 import { ActionButton, Badge } from "./components";
 import { memoryTranslations } from "./i18n";
-import { copyTextToClipboard } from "./web";
+import { HostSyncSettingsPanel } from "./HostSyncSettings";
 
 interface HostProviderOption {
   id: string;
@@ -89,17 +84,10 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const updateStoreSettings = useRpc(updateStoreSettingsRpc);
   const getScheduleStatuses = useRpc(getScheduleStatusesRpc);
   const runScheduleNow = useRpc(runScheduleNowRpc);
-  const getHostSyncStatus = useRpc(getHostSyncStatusRpc);
-  const generateHostSyncKey = useRpc(generateHostSyncKeyRpc);
-  const setHostSyncKey = useRpc(setHostSyncKeyRpc);
-  const runHostSyncNow = useRpc(runHostSyncNowRpc);
-
   const [nameDrafts, setNameDrafts] = useState<NameDraftMap>({});
-  const [peerUrlDraft, setPeerUrlDraft] = useState<string | null>(null);
-  const [listenHostDraft, setListenHostDraft] = useState<string | null>(null);
-  const [listenPortDraft, setListenPortDraft] = useState<string | null>(null);
-  const [importKeyDraft, setImportKeyDraft] = useState("");
-  const [revealedPairingKey, setRevealedPairingKey] = useState<string | null>(null);
+  const [page, setPage] = useState<"sync" | "maintenance" | "basic">("sync");
+  const [scheduleDetails, setScheduleDetails] = useState(false);
+  const [pendingGrace, setPendingGrace] = useState<number | null>(null);
   const nameDraftsRef = useRef<NameDraftMap>({});
   const saveChainRef = useRef(Promise.resolve());
   const revisionListenersRef = useRef<RevisionListener[]>([]);
@@ -141,6 +129,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   });
 
   const providersQuery = useQuery({
+    enabled: page === "maintenance" && scheduleDetails,
     queryKey: ["personal-memory", "host-providers"],
     queryFn: async () => {
       const result: HostProviderOption[] = [];
@@ -152,8 +141,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           if (!id || seen.has(id)) continue;
           seen.add(id);
           const ready = entry.enabled !== false && entry.status === "ready";
-          const statusKind =
-            entry.enabled === false ? "disabled" : ready ? "ready" : "other";
+          const statusKind = entry.enabled === false ? "disabled" : ready ? "ready" : "other";
           result.push({
             id,
             statusKind,
@@ -198,7 +186,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const modelsMapQuery = useQuery({
     queryKey: ["personal-memory", "provider-models", activeProviderIdsKey],
-    enabled: activeProviderIdsKey.length > 0,
+    enabled: page === "maintenance" && scheduleDetails && activeProviderIdsKey.length > 0,
     queryFn: async () => {
       const map: HostModelMap = {};
       const providerIds = activeProviderIdsKey.split(",").filter(Boolean);
@@ -228,72 +216,12 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   });
 
   const scheduleStatusesQuery = useQuery({
+    enabled: page === "maintenance",
     queryKey: ["personal-memory", "schedule-statuses"],
     queryFn: () => getScheduleStatuses({}),
     refetchInterval: (query) => {
       const anyRunning = query.state.data?.statuses.some((s) => s.running);
       return anyRunning ? 3000 : false;
-    },
-  });
-
-  const hostSyncStatusQuery = useQuery({
-    queryKey: ["personal-memory", "host-sync-status"],
-    queryFn: () => getHostSyncStatus({}),
-    refetchInterval: (query) => (query.state.data?.running ? 2000 : false),
-  });
-
-  const generateHostSyncKeyMutation = useMutation({
-    mutationFn: () => generateHostSyncKey({}),
-    onSuccess: (res) => {
-      setRevealedPairingKey(res.pairingKey);
-      void queryClient.invalidateQueries({ queryKey: ["personal-memory", "host-sync-status"] });
-      toast.show(t("settings.hostSyncToastKeyGenerated"), { variant: "success" });
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
-    },
-  });
-
-  const importHostSyncKeyMutation = useMutation({
-    mutationFn: async (rawInput: string) => {
-      const parsed = parseHostSyncImportInput(rawInput);
-      if (!parsed.pairingKey) {
-        throw new Error(t("settings.hostSyncToastInvalidInvite"));
-      }
-      const res = await setHostSyncKey({ pairingKey: parsed.pairingKey });
-      return { res, importedPeerUrl: parsed.peerUrl };
-    },
-    onSuccess: ({ importedPeerUrl }) => {
-      setImportKeyDraft("");
-      setRevealedPairingKey(null);
-      void queryClient.invalidateQueries({ queryKey: ["personal-memory", "host-sync-status"] });
-      if (importedPeerUrl) {
-        setPeerUrlDraft(null);
-        updateHostSyncPatch(
-          { enabled: true, peerUrl: importedPeerUrl },
-          t("settings.hostSyncToastKeyAndUrlImported", { url: importedPeerUrl }),
-        );
-      } else {
-        toast.show(t("settings.hostSyncToastKeyImported"), { variant: "success" });
-      }
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
-    },
-  });
-
-  const runHostSyncMutation = useMutation({
-    mutationFn: () => runHostSyncNow({}),
-    onSuccess: (res) => {
-      invalidateStoreState();
-      if (res.ok) {
-        toast.show(res.summary, { variant: "success" });
-      } else {
-        toast.error(res.summary);
-      }
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
     },
   });
 
@@ -390,16 +318,11 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         const ok = await pluginSettings.save(nextValues, prevRevision);
         if (!ok) {
           await new Promise((r) => setTimeout(r, 0));
-          toast.error(
-            latestPluginSnapRef.current.saveError || t("settings.toastSaveConflict"),
-          );
+          toast.error(latestPluginSnapRef.current.saveError || t("settings.toastSaveConflict"));
           return;
         }
         await waitNextRevision;
-        if (
-          !sawUpdatedRevision &&
-          latestPluginSnapRef.current.revision === prevRevision
-        ) {
+        if (!sawUpdatedRevision && latestPluginSnapRef.current.revision === prevRevision) {
           await pluginSettings.reload();
           await new Promise((r) => setTimeout(r, 0));
         }
@@ -436,116 +359,19 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         ...cur,
         hostSync: { ...cur.hostSync, ...patch },
       }),
-      { successMessage: successMessage ?? t("settings.hostSyncToastUpdated"), onCommitted },
+      { successMessage: successMessage ?? t("sync.saved"), onCommitted },
     );
   };
 
-  const hostSyncValues = pluginValues.hostSync;
-  const hostSyncStatus = hostSyncStatusQuery.data;
-  const hostSyncRunning = Boolean(hostSyncStatus?.running) || runHostSyncMutation.isPending;
-  const suggestedListenHosts = hostSyncStatus?.suggestedListenHosts ?? [];
-  const isLoopbackListenHost =
-    hostSyncValues.listenHost === "127.0.0.1" ||
-    hostSyncValues.listenHost === "::1" ||
-    hostSyncValues.listenHost.toLowerCase() === "localhost";
-  const shareableListenEndpoint =
-    hostSyncValues.listenEnabled && !isLoopbackListenHost
-      ? `http://${hostSyncValues.listenHost}:${hostSyncValues.listenPort}`
-      : hostSyncValues.listenEnabled && suggestedListenHosts.length > 0
-        ? `http://${suggestedListenHosts[0]!.host}:${hostSyncValues.listenPort}`
-        : null;
-  const revealedInviteText = revealedPairingKey
-    ? formatHostSyncPairingInvite({
-        pairingKey: revealedPairingKey,
-        peerUrl: shareableListenEndpoint,
-      })
-    : null;
-
-  const commitPeerUrlDraft = () => {
-    if (peerUrlDraft === null || savingAny || !hostSyncValues.enabled) return;
-    const nextUrl = peerUrlDraft.trim();
-    if (nextUrl === hostSyncValues.peerUrl) {
-      setPeerUrlDraft(null);
-      return;
-    }
-    updateHostSyncPatch({ peerUrl: nextUrl }, undefined, () => setPeerUrlDraft(null));
-  };
-
-  const commitListenHostDraft = () => {
-    if (listenHostDraft === null || savingAny || !hostSyncValues.enabled) return;
-    const nextHost = listenHostDraft.trim();
-    if (!nextHost || nextHost === hostSyncValues.listenHost) {
-      setListenHostDraft(null);
-      return;
-    }
-    updateHostSyncPatch({ listenHost: nextHost }, undefined, () => setListenHostDraft(null));
-  };
-
-  const commitListenPortDraft = () => {
-    if (listenPortDraft === null || savingAny || !hostSyncValues.enabled) return;
-    const trimmed = listenPortDraft.trim();
-    if (trimmed === String(hostSyncValues.listenPort)) {
-      setListenPortDraft(null);
-      return;
-    }
-    const parsedPort = Number(trimmed);
-    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
-      toast.error(t("settings.hostSyncToastInvalidPort"));
-      return;
-    }
-    updateHostSyncPatch({ listenPort: parsedPort }, undefined, () => setListenPortDraft(null));
-  };
-
-  const handleCopyHostSyncText = async (text: string) => {
-    const copied = await copyTextToClipboard(text);
-    if (copied) {
-      toast.show(t("settings.hostSyncToastCopied"), { variant: "success" });
-    } else {
-      toast.show(t("settings.hostSyncToastCopyFallback"), { variant: "info" });
-    }
-  };
-
-  const hostSyncGuide: { text: string; tone: "muted" | "warning" | "success" } = !hostSyncValues.enabled
-    ? { text: t("settings.hostSyncGuideDisabled"), tone: "muted" }
-    : !hostSyncStatus?.keyConfigured
-      ? { text: t("settings.hostSyncGuideNeedKey"), tone: "warning" }
-      : hostSyncValues.listenEnabled && isLoopbackListenHost && suggestedListenHosts.length > 0
-        ? { text: t("settings.hostSyncGuideLoopbackWarn"), tone: "warning" }
-        : hostSyncValues.peerUrl.trim()
-          ? {
-              text: t("settings.hostSyncGuideReadyToSync", {
-                peerUrl: hostSyncValues.peerUrl.trim(),
-              }),
-              tone: "success",
-            }
-          : hostSyncValues.listenEnabled && hostSyncStatus?.listenAddress
-            ? {
-                text: t("settings.hostSyncGuideListenerReady", {
-                  address: hostSyncStatus.listenAddress,
-                }),
-                tone: "success",
-              }
-            : { text: t("settings.hostSyncGuideNeedPeerUrl"), tone: "warning" };
-  const hostSyncIntervalStr = String(hostSyncValues.intervalHours);
-  const baseHostSyncIntervalOptions = [
-    { label: t("settings.interval1h"), value: "1" },
-    { label: t("settings.hostSyncInterval2h"), value: "2" },
-    { label: t("settings.hostSyncInterval4h"), value: "4" },
-    { label: t("settings.interval6h"), value: "6" },
-    { label: t("settings.interval12h"), value: "12" },
-    { label: t("settings.interval24h"), value: "24" },
-  ];
-  const hostSyncIntervalOptions = baseHostSyncIntervalOptions.some(
-    (o) => o.value === hostSyncIntervalStr,
-  )
-    ? baseHostSyncIntervalOptions
-    : [
-        ...baseHostSyncIntervalOptions,
-        {
-          label: t("settings.intervalCustom", { hours: hostSyncIntervalStr }),
-          value: hostSyncIntervalStr,
-        },
-      ];
+  const pendingPurgeCount =
+    pendingGrace === null
+      ? 0
+      : storeStateQuery.data.details.filter(
+          (d) =>
+            d.status !== "active" &&
+            (pendingGrace === 0 ||
+              Date.now() - Date.parse(d.updatedAt) >= pendingGrace * 86_400_000),
+        ).length;
 
   const updateScheduleAt = (
     scheduleId: string,
@@ -631,806 +457,541 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         gap: 18,
       }}
     >
-      <SettingsSection title={t("settings.sectionCore")}>
-        <SettingsCard>
-          <SettingsSwitch
-            label={t("settings.enableLabel")}
-            hint={t("settings.enableHint")}
-            value={storeSettings.enabled}
-            disabled={savingAny}
-            onValueChange={(enabled) => storeSettingsMutation.mutate({ enabled })}
-          />
-          <SettingsSwitch
-            label={t("settings.autoExtractLabel")}
-            hint={t("settings.autoExtractHint")}
-            value={storeSettings.autoExtract}
-            disabled={savingAny}
-            onValueChange={(autoExtract) => storeSettingsMutation.mutate({ autoExtract })}
-          />
-          <SettingsSwitch
-            label={t("settings.promoteLabel")}
-            hint={t("settings.promoteHint")}
-            value={pluginValues.promoteWorkspaceOnArchive}
-            disabled={savingAny}
-            onValueChange={(promoteWorkspaceOnArchive) =>
-              void savePluginPatch({ promoteWorkspaceOnArchive })
-            }
-          />
-          <SettingsSwitch
-            label={t("settings.noticesLabel")}
-            hint={t("settings.noticesHint")}
-            value={pluginValues.showTimelineNotices}
-            disabled={savingAny}
-            onValueChange={(showTimelineNotices) =>
-              void savePluginPatch({ showTimelineNotices })
-            }
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection
-        title={t("settings.sectionSchedules")}
-        trailing={
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {(["sync", "maintenance", "basic"] as const).map((item) => (
           <ActionButton
-            label={t("settings.addSchedule")}
-            icon="Plus"
-            tone="primary"
-            disabled={savingAny || pluginValues.schedules.length >= 12}
+            key={item}
             theme={theme}
-            onPress={handleAddSchedule}
+            label={
+              item === "sync"
+                ? t("sync.title")
+                : item === "maintenance"
+                  ? t("settings.sectionSchedules")
+                  : t("sync.basic")
+            }
+            tone={page === item ? "primary" : "default"}
+            onPress={() => {
+              setPage(item);
+              setPendingGrace(null);
+            }}
           />
-        }
-      >
-        <View style={{ gap: 12 }}>
-          {pluginValues.schedules.length === 0 ? (
-            <SettingsCard>
-              <View style={{ padding: 16, gap: 6 }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                  {t("settings.emptySchedulesTitle")}
-                </Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {t("settings.emptySchedulesHint")}
-                </Text>
-              </View>
-            </SettingsCard>
-          ) : (
-            pluginValues.schedules.map((sched, idx) => {
-              const status = statusById[sched.id];
-              const isRunning = Boolean(status?.running) ||
-                (runScheduleMutation.isPending && runScheduleMutation.variables === sched.id);
+        ))}
+      </View>
+      {page === "sync" && (
+        <HostSyncSettingsPanel
+          theme={theme}
+          config={pluginValues.hostSync}
+          enabled={storeSettings.enabled}
+          saving={savingAny}
+          save={updateHostSyncPatch}
+        />
+      )}
+      {page === "basic" && (
+        <SettingsSection title={t("settings.sectionCore")}>
+          <SettingsCard>
+            <SettingsSwitch
+              label={t("settings.enableLabel")}
+              hint={t("settings.enableHint")}
+              value={storeSettings.enabled}
+              disabled={savingAny}
+              onValueChange={(enabled) => storeSettingsMutation.mutate({ enabled })}
+            />
+            <SettingsSwitch
+              label={t("settings.autoExtractLabel")}
+              hint={t("settings.autoExtractHint")}
+              value={storeSettings.autoExtract}
+              disabled={savingAny}
+              onValueChange={(autoExtract) => storeSettingsMutation.mutate({ autoExtract })}
+            />
+            <SettingsSwitch
+              label={t("settings.promoteLabel")}
+              hint={t("settings.promoteHint")}
+              value={pluginValues.promoteWorkspaceOnArchive}
+              disabled={savingAny}
+              onValueChange={(promoteWorkspaceOnArchive) =>
+                void savePluginPatch({ promoteWorkspaceOnArchive })
+              }
+            />
+            <SettingsSwitch
+              label={t("settings.noticesLabel")}
+              hint={t("settings.noticesHint")}
+              value={pluginValues.showTimelineNotices}
+              disabled={savingAny}
+              onValueChange={(showTimelineNotices) => void savePluginPatch({ showTimelineNotices })}
+            />
+          </SettingsCard>
+        </SettingsSection>
+      )}
 
-              const intervalStr = String(sched.intervalHours);
-              const intervalOptions = scheduleIntervalOptions.some(
-                (o) => o.value === intervalStr,
-              )
-                ? scheduleIntervalOptions
-                : [
-                    ...scheduleIntervalOptions,
-                    { label: t("settings.intervalCustom", { hours: intervalStr }), value: intervalStr },
+      {page === "maintenance" && (
+        <>
+          <SettingsSection
+            title={t("settings.sectionSchedules")}
+            trailing={
+              <ActionButton
+                theme={theme}
+                label={scheduleDetails ? t("sync.less") : t("sync.details")}
+                onPress={() => setScheduleDetails(!scheduleDetails)}
+              />
+            }
+          >
+            <View style={{ gap: 12 }}>
+              {pluginValues.hostSync.enabled &&
+                pluginValues.schedules.some((task) => task.kind === "agent-compact") && (
+                  <SettingsCard>
+                    <SettingsSwitch
+                      label={t("sync.sharedMerge")}
+                      hint={t("sync.sharedHint")}
+                      disabled={savingAny}
+                      value={compactsSharedMemories(pluginValues.hostSync)}
+                      onValueChange={(compactShared) => updateHostSyncPatch({ compactShared })}
+                    />
+                  </SettingsCard>
+                )}
+              {(scheduleDetails || !pluginValues.schedules.length) && (
+                <ActionButton
+                  label={t("settings.addSchedule")}
+                  icon="Plus"
+                  tone="primary"
+                  disabled={savingAny || pluginValues.schedules.length >= 12}
+                  theme={theme}
+                  onPress={handleAddSchedule}
+                />
+              )}
+              {pluginValues.schedules.length === 0 ? (
+                <SettingsCard>
+                  <View style={{ padding: 16, gap: 6 }}>
+                    <Text
+                      style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}
+                    >
+                      {t("settings.emptySchedulesTitle")}
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      {t("settings.emptySchedulesHint")}
+                    </Text>
+                  </View>
+                </SettingsCard>
+              ) : (
+                pluginValues.schedules.map((sched, idx) => {
+                  const status = statusById[sched.id];
+                  const isRunning =
+                    Boolean(status?.running) ||
+                    (runScheduleMutation.isPending && runScheduleMutation.variables === sched.id);
+
+                  const intervalStr = String(sched.intervalHours);
+                  const intervalOptions = scheduleIntervalOptions.some(
+                    (o) => o.value === intervalStr,
+                  )
+                    ? scheduleIntervalOptions
+                    : [
+                        ...scheduleIntervalOptions,
+                        {
+                          label: t("settings.intervalCustom", { hours: intervalStr }),
+                          value: intervalStr,
+                        },
+                      ];
+
+                  const providerValue = sched.provider || "auto";
+                  const providerOptions = [
+                    { label: t("settings.providerAuto"), value: "auto" },
+                    ...hostProviders.map((p) => ({
+                      label: formatProviderOptionLabel(p),
+                      value: p.id,
+                    })),
+                    ...(providerValue !== "auto" &&
+                    !hostProviders.some((p) => p.id === providerValue)
+                      ? [
+                          {
+                            label: t("settings.providerSaved", { provider: providerValue }),
+                            value: providerValue,
+                          },
+                        ]
+                      : []),
                   ];
 
-              const providerValue = sched.provider || "auto";
-              const providerOptions = [
-                { label: t("settings.providerAuto"), value: "auto" },
-                ...hostProviders.map((p) => ({
-                  label: formatProviderOptionLabel(p),
-                  value: p.id,
-                })),
-                ...(providerValue !== "auto" &&
-                !hostProviders.some((p) => p.id === providerValue)
-                  ? [{ label: t("settings.providerSaved", { provider: providerValue }), value: providerValue }]
-                  : []),
-              ];
+                  const fetchedModels =
+                    providerValue !== "auto" ? (modelsByProvider[providerValue] ?? []) : [];
+                  const defaultModelObj = fetchedModels.find((m) => m.isDefault);
+                  const defaultModelLabel =
+                    providerValue === "auto"
+                      ? t("settings.modelFollowAuto")
+                      : defaultModelObj
+                        ? t("settings.modelDefaultNamed", { label: defaultModelObj.label })
+                        : t("settings.modelDefaultGeneric");
 
-              const fetchedModels =
-                providerValue !== "auto" ? (modelsByProvider[providerValue] ?? []) : [];
-              const defaultModelObj = fetchedModels.find((m) => m.isDefault);
-              const defaultModelLabel =
-                providerValue === "auto"
-                  ? t("settings.modelFollowAuto")
-                  : defaultModelObj
-                    ? t("settings.modelDefaultNamed", { label: defaultModelObj.label })
-                    : t("settings.modelDefaultGeneric");
+                  const modelValue = sched.model || "";
+                  const modelOptions = [
+                    { label: defaultModelLabel, value: "" },
+                    ...fetchedModels.map((m) => ({
+                      label: m.isDefault
+                        ? t("settings.modelDefaultSuffix", { label: m.label })
+                        : m.label,
+                      value: m.id,
+                    })),
+                    ...(modelValue && !fetchedModels.some((m) => m.id === modelValue)
+                      ? [
+                          {
+                            label: t("settings.modelSaved", { model: modelValue }),
+                            value: modelValue,
+                          },
+                        ]
+                      : []),
+                  ];
 
-              const modelValue = sched.model || "";
-              const modelOptions = [
-                { label: defaultModelLabel, value: "" },
-                ...fetchedModels.map((m) => ({
-                  label: m.isDefault
-                    ? t("settings.modelDefaultSuffix", { label: m.label })
-                    : m.label,
-                  value: m.id,
-                })),
-                ...(modelValue && !fetchedModels.some((m) => m.id === modelValue)
-                  ? [{ label: t("settings.modelSaved", { model: modelValue }), value: modelValue }]
-                  : []),
-              ];
+                  const draftName = nameDrafts[sched.id] ?? sched.name;
 
-              const draftName = nameDrafts[sched.id] ?? sched.name;
-
-              return (
-                <SettingsCard key={sched.id}>
-                  <View
-                    style={{
-                      paddingHorizontal: 16,
-                      paddingTop: 14,
-                      paddingBottom: 8,
-                      flexDirection: "row",
-                      flexWrap: "wrap",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 8,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                      <Badge
-                        label={t("settings.badgeSchedule", { index: idx + 1 })}
-                        tone="accent"
-                        theme={theme}
-                      />
-                      <Badge
-                        label={
-                          sched.kind === "agent-compact"
-                            ? t("settings.badgeCompact")
-                            : t("settings.badgeLruGc")
-                        }
-                        theme={theme}
-                      />
-                      <Badge
-                        label={
-                          isRunning
-                            ? t("settings.badgeRunning")
-                            : sched.enabled
-                              ? t("settings.badgeEnabled")
-                              : t("settings.badgePaused")
-                        }
-                        tone={isRunning ? "accent" : sched.enabled ? "success" : "muted"}
-                        theme={theme}
-                      />
-                    </View>
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                      <ActionButton
-                        label={isRunning ? t("settings.running") : t("settings.runNow")}
-                        icon="Play"
-                        tone="primary"
-                        disabled={isRunning || savingAny}
-                        theme={theme}
-                        onPress={() => runScheduleMutation.mutate(sched.id)}
-                      />
-                      <ActionButton
-                        label={t("common.delete")}
-                        icon="Trash2"
-                        tone="danger"
-                        disabled={isRunning || savingAny}
-                        theme={theme}
-                        onPress={() => handleDeleteSchedule(sched.id)}
-                      />
-                    </View>
-                  </View>
-
-                  <SettingsRow label={t("settings.nameLabel")} hint={t("settings.nameHint")}>
-                    <TextInput
-                      value={draftName}
-                      editable={!savingAny}
-                      onChangeText={(text) => {
-                        nameDraftsRef.current[sched.id] = text;
-                        setNameDrafts((prev) => ({ ...prev, [sched.id]: text }));
-                      }}
-                      onBlur={() => {
-                        const rawDraft = nameDraftsRef.current[sched.id];
-                        if (rawDraft === undefined) return;
-                        const trimmed = rawDraft.trim();
-                        const clearDraftIfUnchanged = () => {
-                          if (nameDraftsRef.current[sched.id] !== rawDraft) {
-                            return;
-                          }
-                          delete nameDraftsRef.current[sched.id];
-                          setNameDrafts((prev) => {
-                            if (prev[sched.id] !== rawDraft) return prev;
-                            const copy = { ...prev };
-                            delete copy[sched.id];
-                            return copy;
-                          });
-                        };
-                        if (trimmed && trimmed !== sched.name) {
-                          updateScheduleAt(
-                            sched.id,
-                            { name: trimmed },
-                            t("settings.toastScheduleNameUpdated"),
-                            clearDraftIfUnchanged,
-                          );
-                        } else {
-                          clearDraftIfUnchanged();
-                        }
-                      }}
-                      placeholder={t("settings.namePlaceholder")}
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      style={{
-                        color: theme.colors.foreground,
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        borderWidth: 1,
-                        borderRadius: 8,
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        minWidth: layout.compact ? 150 : 220,
-                        fontSize: 13,
-                      }}
-                    />
-                  </SettingsRow>
-
-                  <SettingsSwitch
-                    label={t("settings.enableScheduleLabel")}
-                    hint={t("settings.enableScheduleHint")}
-                    value={sched.enabled}
-                    disabled={savingAny}
-                    onValueChange={(enabled) =>
-                      updateScheduleAt(
-                        sched.id,
-                        { enabled },
-                        enabled ? t("settings.toastScheduleEnabled") : t("settings.toastSchedulePaused"),
-                      )
-                    }
-                  />
-
-                  <SettingsSelect<MemoryScheduleKind>
-                    label={t("settings.kindLabel")}
-                    hint={
-                      sched.kind === "agent-compact"
-                        ? t("settings.kindHintCompact")
-                        : t("settings.kindHintLru")
-                    }
-                    value={sched.kind}
-                    options={[
-                      {
-                        label: t("settings.kindOptionLru"),
-                        value: "lru-gc",
-                      },
-                      {
-                        label: t("settings.kindOptionCompact"),
-                        value: "agent-compact",
-                      },
-                    ]}
-                    disabled={savingAny}
-                    onValueChange={(kind) =>
-                      updateScheduleAt(sched.id, { kind }, t("settings.toastScheduleKindUpdated"))
-                    }
-                  />
-
-                  <SettingsSelect
-                    label={t("settings.intervalLabel")}
-                    hint={t("settings.intervalHint")}
-                    value={intervalStr}
-                    options={intervalOptions}
-                    disabled={savingAny}
-                    onValueChange={(val) =>
-                      updateScheduleAt(
-                        sched.id,
-                        { intervalHours: Math.max(1, Number(val) || 24) },
-                        t("settings.toastScheduleIntervalUpdated"),
-                      )
-                    }
-                  />
-
-                  {sched.kind === "agent-compact" ? (
-                    <>
-                      <SettingsSelect
-                        label={t("settings.providerLabel")}
-                        hint={t("settings.providerHint")}
-                        value={providerValue}
-                        options={providerOptions}
-                        disabled={savingAny}
-                        onValueChange={(provider) =>
-                          updateScheduleAt(
-                            sched.id,
-                            { provider, model: "" },
-                            t("settings.toastProviderUpdated", { provider }),
-                          )
-                        }
-                      />
-                      <SettingsSelect
-                        label={t("settings.modelLabel")}
-                        hint={
-                          providerValue === "auto"
-                            ? t("settings.modelHintAuto")
-                            : t("settings.modelHintPick")
-                        }
-                        value={modelValue}
-                        options={modelOptions}
-                        disabled={savingAny || providerValue === "auto"}
-                        onValueChange={(model) =>
-                          updateScheduleAt(
-                            sched.id,
-                            { model },
-                            model
-                              ? t("settings.toastModelUpdated", { model })
-                              : t("settings.toastModelDefault"),
-                          )
-                        }
-                      />
-                    </>
-                  ) : null}
-
-                  {status?.lastRunAt || status?.lastSummary || status?.lastError ? (
-                    <View
-                      style={{
-                        paddingHorizontal: 16,
-                        paddingVertical: 10,
-                        borderTopWidth: 1,
-                        borderTopColor: theme.colors.border,
-                        gap: 4,
-                      }}
-                    >
-                      {status.lastRunAt ? (
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                          {t("settings.lastRunAt", {
-                            time: new Date(status.lastRunAt).toLocaleString(),
-                          })}
-                        </Text>
-                      ) : null}
-                      {status.lastSummary ? (
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                          {t("settings.lastSummary", { summary: status.lastSummary })}
-                        </Text>
-                      ) : null}
-                      {status.lastError ? (
-                        <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-                          {t("settings.lastError", { error: status.lastError })}
-                        </Text>
-                      ) : null}
-                    </View>
-                  ) : null}
-                </SettingsCard>
-              );
-            })
-          )}
-        </View>
-      </SettingsSection>
-
-      <SettingsSection
-        title={t("settings.sectionHostSync")}
-        trailing={
-          <ActionButton
-            label={hostSyncRunning ? t("settings.hostSyncSyncing") : t("settings.hostSyncSyncNow")}
-            icon="RefreshCw"
-            tone="primary"
-            disabled={
-              hostSyncRunning ||
-              savingAny ||
-              !hostSyncValues.enabled ||
-              !hostSyncValues.peerUrl.trim() ||
-              !hostSyncStatus?.keyConfigured
-            }
-            theme={theme}
-            onPress={() => runHostSyncMutation.mutate()}
-          />
-        }
-      >
-        <SettingsCard>
-          <View
-            style={{
-              paddingHorizontal: 16,
-              paddingTop: 14,
-              paddingBottom: 6,
-              flexDirection: "row",
-              flexWrap: "wrap",
-              gap: 6,
-            }}
-          >
-            <Badge
-              label={
-                hostSyncValues.enabled
-                  ? t("settings.hostSyncBadgeOn")
-                  : t("settings.hostSyncBadgeOff")
-              }
-              tone={hostSyncValues.enabled ? "success" : "muted"}
-              theme={theme}
-            />
-            <Badge
-              label={
-                hostSyncStatus?.keyConfigured
-                  ? t("settings.hostSyncBadgeKeyReady")
-                  : t("settings.hostSyncBadgeKeyMissing")
-              }
-              tone={hostSyncStatus?.keyConfigured ? "accent" : "warning"}
-              theme={theme}
-            />
-            {hostSyncStatus?.listening ? (
-              <Badge
-                label={t("settings.hostSyncBadgeListening")}
-                tone="success"
-                theme={theme}
-              />
-            ) : null}
-          </View>
-
-          <View
-            style={{
-              marginHorizontal: 16,
-              marginBottom: 8,
-              paddingHorizontal: 12,
-              paddingVertical: 8,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor:
-                hostSyncGuide.tone === "warning"
-                  ? theme.colors.statusWarning
-                  : hostSyncGuide.tone === "success"
-                    ? theme.colors.statusSuccess
-                    : theme.colors.border,
-            }}
-          >
-            <Text
-              style={{
-                color:
-                  hostSyncGuide.tone === "warning"
-                    ? theme.colors.statusWarning
-                    : hostSyncGuide.tone === "success"
-                      ? theme.colors.statusSuccess
-                      : theme.colors.foregroundMuted,
-                fontSize: 12,
-                lineHeight: 17,
-              }}
-            >
-              {hostSyncGuide.text}
-            </Text>
-          </View>
-
-          <SettingsSwitch
-            label={t("settings.hostSyncEnableLabel")}
-            hint={t("settings.hostSyncEnableHint")}
-            value={hostSyncValues.enabled}
-            disabled={savingAny}
-            onValueChange={(enabled) => updateHostSyncPatch({ enabled })}
-          />
-
-          <SettingsSwitch
-            label={t("settings.hostSyncAutoLabel")}
-            hint={t("settings.hostSyncAutoHint")}
-            value={hostSyncValues.autoSyncEnabled}
-            disabled={savingAny || !hostSyncValues.enabled}
-            onValueChange={(autoSyncEnabled) => updateHostSyncPatch({ autoSyncEnabled })}
-          />
-
-          <SettingsSelect
-            label={t("settings.hostSyncIntervalLabel")}
-            hint={t("settings.hostSyncIntervalHint")}
-            value={hostSyncIntervalStr}
-            options={hostSyncIntervalOptions}
-            disabled={savingAny || !hostSyncValues.enabled}
-            onValueChange={(val) =>
-              updateHostSyncPatch({ intervalHours: Number(val) })
-            }
-          />
-
-          <SettingsRow
-            label={t("settings.hostSyncPeerUrlLabel")}
-            hint={t("settings.hostSyncPeerUrlHint")}
-          >
-            <View style={{ flexDirection: "row", gap: 8, alignItems: "center", flex: 1 }}>
-              <View style={{ flex: 1 }}>
-                <TextInput
-                  value={peerUrlDraft ?? hostSyncValues.peerUrl}
-                  onChangeText={setPeerUrlDraft}
-                  onSubmitEditing={commitPeerUrlDraft}
-                  onBlur={commitPeerUrlDraft}
-                  placeholder={t("settings.hostSyncPeerUrlPlaceholder")}
-                  editable={!savingAny && hostSyncValues.enabled}
-                />
-              </View>
-              <ActionButton
-                label={t("common.save")}
-                icon="Check"
-                tone="primary"
-                disabled={
-                  savingAny ||
-                  !hostSyncValues.enabled ||
-                  peerUrlDraft === null ||
-                  peerUrlDraft.trim() === hostSyncValues.peerUrl
-                }
-                theme={theme}
-                onPress={commitPeerUrlDraft}
-              />
-            </View>
-          </SettingsRow>
-
-          <SettingsSwitch
-            label={t("settings.hostSyncListenLabel")}
-            hint={t("settings.hostSyncListenHint")}
-            value={hostSyncValues.listenEnabled}
-            disabled={savingAny || !hostSyncValues.enabled}
-            onValueChange={(listenEnabled) => updateHostSyncPatch({ listenEnabled })}
-          />
-
-          {hostSyncValues.listenEnabled ? (
-            <>
-              <SettingsRow
-                label={t("settings.hostSyncListenHostLabel")}
-                hint={t("settings.hostSyncListenHostHint")}
-              >
-                <View style={{ gap: 8, flex: 1 }}>
-                  <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
-                    <View style={{ flex: 1 }}>
-                      <TextInput
-                        value={listenHostDraft ?? hostSyncValues.listenHost}
-                        onChangeText={setListenHostDraft}
-                        onSubmitEditing={commitListenHostDraft}
-                        onBlur={commitListenHostDraft}
-                        placeholder="127.0.0.1"
-                        editable={!savingAny && hostSyncValues.enabled}
-                      />
-                    </View>
-                    <ActionButton
-                      label={t("common.save")}
-                      icon="Check"
-                      disabled={
-                        savingAny ||
-                        !hostSyncValues.enabled ||
-                        listenHostDraft === null ||
-                        listenHostDraft.trim() === hostSyncValues.listenHost
-                      }
-                      theme={theme}
-                      onPress={commitListenHostDraft}
-                    />
-                  </View>
-                  {suggestedListenHosts.length > 0 ? (
-                    <View style={{ gap: 4 }}>
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                        {t("settings.hostSyncQuickPickListenHost")}
-                      </Text>
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                        {suggestedListenHosts.map((item) => (
-                          <ActionButton
-                            key={item.host}
-                            label={item.label}
-                            icon="Network"
-                            tone={hostSyncValues.listenHost === item.host ? "primary" : "default"}
-                            disabled={savingAny || hostSyncValues.listenHost === item.host}
+                  return (
+                    <SettingsCard key={sched.id}>
+                      <View
+                        style={{
+                          paddingHorizontal: 16,
+                          paddingTop: 14,
+                          paddingBottom: 8,
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 6,
+                          }}
+                        >
+                          <Badge
+                            label={
+                              sched.id === "sched-lru-gc" || sched.id === "sched-agent-compact"
+                                ? t("settings.badgeSchedule", { index: idx + 1 })
+                                : sched.name
+                            }
+                            tone="accent"
                             theme={theme}
-                            onPress={() => {
-                              setListenHostDraft(null);
-                              updateHostSyncPatch({ listenHost: item.host });
+                          />
+                          <Badge
+                            label={
+                              sched.kind === "agent-compact"
+                                ? t("settings.badgeCompact")
+                                : t("settings.badgeLruGc")
+                            }
+                            theme={theme}
+                          />
+                          <Badge
+                            label={
+                              isRunning
+                                ? t("settings.badgeRunning")
+                                : sched.enabled
+                                  ? t("settings.badgeEnabled")
+                                  : t("settings.badgePaused")
+                            }
+                            tone={isRunning ? "accent" : sched.enabled ? "success" : "muted"}
+                            theme={theme}
+                          />
+                        </View>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                          <ActionButton
+                            label={isRunning ? t("settings.running") : t("settings.runNow")}
+                            icon="Play"
+                            tone="primary"
+                            disabled={isRunning || savingAny || !storeSettings.enabled}
+                            theme={theme}
+                            onPress={() => runScheduleMutation.mutate(sched.id)}
+                          />
+                          {scheduleDetails && (
+                            <ActionButton
+                              label={t("common.delete")}
+                              icon="Trash2"
+                              tone="danger"
+                              disabled={isRunning || savingAny}
+                              theme={theme}
+                              onPress={() => handleDeleteSchedule(sched.id)}
+                            />
+                          )}
+                        </View>
+                      </View>
+
+                      {scheduleDetails && (
+                        <SettingsRow label={t("settings.nameLabel")} hint={t("settings.nameHint")}>
+                          <TextInput
+                            value={draftName}
+                            editable={!savingAny}
+                            onChangeText={(text) => {
+                              nameDraftsRef.current[sched.id] = text;
+                              setNameDrafts((prev) => ({ ...prev, [sched.id]: text }));
+                            }}
+                            onBlur={() => {
+                              const rawDraft = nameDraftsRef.current[sched.id];
+                              if (rawDraft === undefined) return;
+                              const trimmed = rawDraft.trim();
+                              const clearDraftIfUnchanged = () => {
+                                if (nameDraftsRef.current[sched.id] !== rawDraft) {
+                                  return;
+                                }
+                                delete nameDraftsRef.current[sched.id];
+                                setNameDrafts((prev) => {
+                                  if (prev[sched.id] !== rawDraft) return prev;
+                                  const copy = { ...prev };
+                                  delete copy[sched.id];
+                                  return copy;
+                                });
+                              };
+                              if (trimmed && trimmed !== sched.name) {
+                                updateScheduleAt(
+                                  sched.id,
+                                  { name: trimmed },
+                                  t("settings.toastScheduleNameUpdated"),
+                                  clearDraftIfUnchanged,
+                                );
+                              } else {
+                                clearDraftIfUnchanged();
+                              }
+                            }}
+                            placeholder={t("settings.namePlaceholder")}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={{
+                              color: theme.colors.foreground,
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                              borderWidth: 1,
+                              borderRadius: 8,
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              minWidth: layout.compact ? 150 : 220,
+                              fontSize: 13,
                             }}
                           />
-                        ))}
-                        <ActionButton
-                          label={t("settings.hostSyncLoopbackOption")}
-                          icon="Laptop"
-                          tone={hostSyncValues.listenHost === "127.0.0.1" ? "primary" : "default"}
-                          disabled={savingAny || hostSyncValues.listenHost === "127.0.0.1"}
-                          theme={theme}
-                          onPress={() => {
-                            setListenHostDraft(null);
-                            updateHostSyncPatch({ listenHost: "127.0.0.1" });
-                          }}
-                        />
-                      </View>
-                    </View>
-                  ) : null}
-                </View>
-              </SettingsRow>
+                        </SettingsRow>
+                      )}
 
-              <SettingsRow
-                label={t("settings.hostSyncListenPortLabel")}
-                hint={t("settings.hostSyncListenPortHint")}
-              >
-                <View style={{ flexDirection: "row", gap: 8, alignItems: "center", flex: 1 }}>
-                  <View style={{ flex: 1 }}>
-                    <TextInput
-                      value={listenPortDraft ?? String(hostSyncValues.listenPort)}
-                      onChangeText={setListenPortDraft}
-                      onSubmitEditing={commitListenPortDraft}
-                      onBlur={commitListenPortDraft}
-                      placeholder="38421"
-                      editable={!savingAny && hostSyncValues.enabled}
+                      <SettingsSwitch
+                        label={t("settings.enableScheduleLabel")}
+                        hint={t("settings.enableScheduleHint")}
+                        value={sched.enabled}
+                        disabled={savingAny}
+                        onValueChange={(enabled) =>
+                          updateScheduleAt(
+                            sched.id,
+                            { enabled },
+                            enabled
+                              ? t("settings.toastScheduleEnabled")
+                              : t("settings.toastSchedulePaused"),
+                          )
+                        }
+                      />
+
+                      {scheduleDetails && (
+                        <SettingsSelect<MemoryScheduleKind>
+                          label={t("settings.kindLabel")}
+                          hint={
+                            sched.kind === "agent-compact"
+                              ? t("settings.kindHintCompact")
+                              : t("settings.kindHintLru")
+                          }
+                          value={sched.kind}
+                          options={[
+                            {
+                              label: t("settings.kindOptionLru"),
+                              value: "lru-gc",
+                            },
+                            {
+                              label: t("settings.kindOptionCompact"),
+                              value: "agent-compact",
+                            },
+                          ]}
+                          disabled={savingAny}
+                          onValueChange={(kind) =>
+                            updateScheduleAt(
+                              sched.id,
+                              { kind },
+                              t("settings.toastScheduleKindUpdated"),
+                            )
+                          }
+                        />
+                      )}
+
+                      <SettingsSelect
+                        label={t("settings.intervalLabel")}
+                        hint={t("settings.intervalHint")}
+                        value={intervalStr}
+                        options={intervalOptions}
+                        disabled={savingAny}
+                        onValueChange={(val) =>
+                          updateScheduleAt(
+                            sched.id,
+                            { intervalHours: Math.max(1, Number(val) || 24) },
+                            t("settings.toastScheduleIntervalUpdated"),
+                          )
+                        }
+                      />
+
+                      {scheduleDetails && sched.kind === "agent-compact" ? (
+                        <>
+                          <SettingsSelect
+                            label={t("settings.providerLabel")}
+                            hint={t("settings.providerHint")}
+                            value={providerValue}
+                            options={providerOptions}
+                            disabled={savingAny}
+                            onValueChange={(provider) =>
+                              updateScheduleAt(
+                                sched.id,
+                                { provider, model: "" },
+                                t("settings.toastProviderUpdated", { provider }),
+                              )
+                            }
+                          />
+                          <SettingsSelect
+                            label={t("settings.modelLabel")}
+                            hint={
+                              providerValue === "auto"
+                                ? t("settings.modelHintAuto")
+                                : t("settings.modelHintPick")
+                            }
+                            value={modelValue}
+                            options={modelOptions}
+                            disabled={savingAny || providerValue === "auto"}
+                            onValueChange={(model) =>
+                              updateScheduleAt(
+                                sched.id,
+                                { model },
+                                model
+                                  ? t("settings.toastModelUpdated", { model })
+                                  : t("settings.toastModelDefault"),
+                              )
+                            }
+                          />
+                        </>
+                      ) : null}
+
+                      {status?.lastRunAt || status?.lastSummary || status?.lastError ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 16,
+                            paddingVertical: 10,
+                            borderTopWidth: 1,
+                            borderTopColor: theme.colors.border,
+                            gap: 4,
+                          }}
+                        >
+                          {status.lastRunAt ? (
+                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                              {t("settings.lastRunAt", {
+                                time: new Date(status.lastRunAt).toLocaleString(),
+                              })}
+                            </Text>
+                          ) : null}
+                          {status.lastSummary ? (
+                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                              {t("settings.lastSummary", { summary: status.lastSummary })}
+                            </Text>
+                          ) : null}
+                          {status.lastError ? (
+                            <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                              {t("settings.lastError", { error: status.lastError })}
+                            </Text>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </SettingsCard>
+                  );
+                })
+              )}
+            </View>
+          </SettingsSection>
+
+          <SettingsSection title={t("settings.sectionStorage")}>
+            <SettingsCard>
+              <SettingsSelect
+                label={t("settings.retentionLabel")}
+                hint={t("settings.retentionHint")}
+                value={String(storeSettings.retentionDays)}
+                options={[
+                  { label: t("settings.retentionNever"), value: "0" },
+                  { label: t("settings.retention30d"), value: "30" },
+                  { label: t("settings.retention90d"), value: "90" },
+                  { label: t("settings.retention180d"), value: "180" },
+                  { label: t("settings.retention365d"), value: "365" },
+                ]}
+                disabled={savingAny}
+                onValueChange={(val) =>
+                  storeSettingsMutation.mutate({ retentionDays: Number(val) })
+                }
+              />
+              <SettingsSelect
+                label={t("settings.capLabel")}
+                hint={t("settings.capHint")}
+                value={String(storeSettings.maxActiveMemories)}
+                options={[
+                  { label: t("settings.cap100"), value: "100" },
+                  { label: t("settings.cap300"), value: "300" },
+                  { label: t("settings.cap500"), value: "500" },
+                  { label: t("settings.cap1000"), value: "1000" },
+                  { label: t("settings.cap2000"), value: "2000" },
+                ]}
+                disabled={savingAny}
+                onValueChange={(val) =>
+                  storeSettingsMutation.mutate({ maxActiveMemories: Number(val) })
+                }
+              />
+              <SettingsSelect
+                label={t("settings.graceLabel")}
+                hint={t("settings.graceHint")}
+                value={String(pendingGrace ?? storeSettings.inactiveGraceDays)}
+                options={[
+                  { label: t("settings.grace0d"), value: "0" },
+                  { label: t("settings.grace7d"), value: "7" },
+                  { label: t("settings.grace30d"), value: "30" },
+                  { label: t("settings.grace90d"), value: "90" },
+                ]}
+                disabled={savingAny}
+                onValueChange={(val) => {
+                  const days = Number(val);
+                  setPendingGrace(days < storeSettings.inactiveGraceDays ? days : null);
+                  if (days > storeSettings.inactiveGraceDays)
+                    storeSettingsMutation.mutate({ inactiveGraceDays: days });
+                }}
+              />
+              {pendingGrace !== null && (
+                <View style={{ gap: 8, padding: 14 }}>
+                  <Text style={{ color: theme.colors.statusDanger, fontSize: 13, lineHeight: 19 }}>
+                    {t("sync.graceWarning", { days: pendingGrace, count: pendingPurgeCount })}
+                  </Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    <ActionButton
+                      theme={theme}
+                      label={t("common.cancel")}
+                      disabled={savingAny}
+                      onPress={() => setPendingGrace(null)}
+                    />
+                    <ActionButton
+                      theme={theme}
+                      label={t("sync.confirmGrace")}
+                      disabled={savingAny}
+                      tone="danger"
+                      onPress={() =>
+                        storeSettingsMutation.mutate(
+                          { inactiveGraceDays: pendingGrace },
+                          { onSuccess: () => setPendingGrace(null) },
+                        )
+                      }
                     />
                   </View>
-                  <ActionButton
-                    label={t("common.save")}
-                    icon="Check"
-                    disabled={
-                      savingAny ||
-                      !hostSyncValues.enabled ||
-                      listenPortDraft === null ||
-                      listenPortDraft.trim() === String(hostSyncValues.listenPort)
-                    }
-                    theme={theme}
-                    onPress={commitListenPortDraft}
-                  />
                 </View>
-              </SettingsRow>
-            </>
-          ) : null}
-
-          <SettingsRow
-            label={t("settings.hostSyncKeyLabel")}
-            hint={t("settings.hostSyncKeyHint")}
-          >
-            <View style={{ gap: 8, flex: 1 }}>
-              <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <ActionButton
-                  label={t("settings.hostSyncGenerateKey")}
-                  icon="KeyRound"
-                  tone="primary"
-                  disabled={savingAny || generateHostSyncKeyMutation.isPending}
-                  theme={theme}
-                  onPress={() => generateHostSyncKeyMutation.mutate()}
-                />
-                {revealedPairingKey && shareableListenEndpoint && revealedInviteText ? (
-                  <ActionButton
-                    label={t("settings.hostSyncCopyInvite")}
-                    icon="Copy"
-                    tone="primary"
-                    theme={theme}
-                    onPress={() => void handleCopyHostSyncText(revealedInviteText)}
-                  />
-                ) : null}
-                {revealedPairingKey ? (
-                  <ActionButton
-                    label={t("settings.hostSyncCopyKeyOnly")}
-                    icon="Copy"
-                    theme={theme}
-                    onPress={() => void handleCopyHostSyncText(revealedPairingKey)}
-                  />
-                ) : null}
-              </View>
-              {revealedPairingKey ? (
-                <View
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    backgroundColor: theme.colors.surface2,
-                    gap: 6,
-                  }}
-                >
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                    {t("settings.hostSyncGeneratedNotice")}
-                  </Text>
-                  <Text
-                    selectable
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: 12,
-                      fontFamily: "monospace",
-                    }}
-                  >
-                    {revealedInviteText ?? revealedPairingKey}
-                  </Text>
-                </View>
-              ) : null}
-              <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
-                <View style={{ flex: 1 }}>
-                  <TextInput
-                    value={importKeyDraft}
-                    onChangeText={setImportKeyDraft}
-                    onSubmitEditing={() => {
-                      const trimmed = importKeyDraft.trim();
-                      if (!trimmed || savingAny || importHostSyncKeyMutation.isPending) return;
-                      importHostSyncKeyMutation.mutate(trimmed);
-                    }}
-                    placeholder={t("settings.hostSyncKeyPlaceholder")}
-                    editable={!savingAny && !importHostSyncKeyMutation.isPending}
-                  />
-                </View>
-                <ActionButton
-                  label={t("settings.hostSyncImportKey")}
-                  icon="Download"
-                  tone={importKeyDraft.trim().length > 0 ? "primary" : "default"}
-                  disabled={
-                    savingAny ||
-                    importHostSyncKeyMutation.isPending ||
-                    importKeyDraft.trim().length === 0
-                  }
-                  theme={theme}
-                  onPress={() => importHostSyncKeyMutation.mutate(importKeyDraft.trim())}
-                />
-              </View>
-            </View>
-          </SettingsRow>
-
-          {hostSyncStatus ? (
-            <View style={{ paddingHorizontal: 16, paddingBottom: 14, gap: 4 }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                {t("settings.hostSyncReplicaMeta", { replicaId: hostSyncStatus.replicaId })}
-              </Text>
-              {hostSyncStatus.listenAddress ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {t("settings.hostSyncListenMeta", { address: hostSyncStatus.listenAddress })}
-                </Text>
-              ) : null}
-              {hostSyncStatus.nextScheduledAt ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {t("settings.hostSyncNextRun", {
-                    time: new Date(hostSyncStatus.nextScheduledAt).toLocaleString(),
-                  })}
-                </Text>
-              ) : null}
-              {hostSyncStatus.lastSyncAt ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {t("settings.lastRunAt", {
-                    time: new Date(hostSyncStatus.lastSyncAt).toLocaleString(),
-                  })}
-                </Text>
-              ) : null}
-              {hostSyncStatus.lastSummary ? (
-                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                  {t("settings.lastSummary", { summary: hostSyncStatus.lastSummary })}
-                </Text>
-              ) : null}
-              {hostSyncStatus.listenError ? (
-                <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-                  {t("settings.lastError", { error: hostSyncStatus.listenError })}
-                </Text>
-              ) : null}
-              {hostSyncStatus.lastError ? (
-                <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-                  {t("settings.lastError", { error: hostSyncStatus.lastError })}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title={t("settings.sectionStorage")}>
-        <SettingsCard>
-          <SettingsSelect
-            label={t("settings.retentionLabel")}
-            hint={t("settings.retentionHint")}
-            value={String(storeSettings.retentionDays)}
-            options={[
-              { label: t("settings.retentionNever"), value: "0" },
-              { label: t("settings.retention30d"), value: "30" },
-              { label: t("settings.retention90d"), value: "90" },
-              { label: t("settings.retention180d"), value: "180" },
-              { label: t("settings.retention365d"), value: "365" },
-            ]}
-            disabled={savingAny}
-            onValueChange={(val) =>
-              storeSettingsMutation.mutate({ retentionDays: Number(val) })
-            }
-          />
-          <SettingsSelect
-            label={t("settings.capLabel")}
-            hint={t("settings.capHint")}
-            value={String(storeSettings.maxActiveMemories)}
-            options={[
-              { label: t("settings.cap100"), value: "100" },
-              { label: t("settings.cap300"), value: "300" },
-              { label: t("settings.cap500"), value: "500" },
-              { label: t("settings.cap1000"), value: "1000" },
-              { label: t("settings.cap2000"), value: "2000" },
-            ]}
-            disabled={savingAny}
-            onValueChange={(val) =>
-              storeSettingsMutation.mutate({ maxActiveMemories: Number(val) })
-            }
-          />
-          <SettingsSelect
-            label={t("settings.graceLabel")}
-            hint={t("settings.graceHint")}
-            value={String(storeSettings.inactiveGraceDays)}
-            options={[
-              { label: t("settings.grace0d"), value: "0" },
-              { label: t("settings.grace7d"), value: "7" },
-              { label: t("settings.grace30d"), value: "30" },
-              { label: t("settings.grace90d"), value: "90" },
-            ]}
-            disabled={savingAny}
-            onValueChange={(val) =>
-              storeSettingsMutation.mutate({ inactiveGraceDays: Number(val) })
-            }
-          />
-          <SettingsSwitch
-            label={t("settings.encryptLabel")}
-            hint={t("settings.encryptHint")}
-            value={storeSettings.encryptAtRest}
-            disabled={savingAny}
-            onValueChange={(encryptAtRest) => storeSettingsMutation.mutate({ encryptAtRest })}
-          />
-        </SettingsCard>
-      </SettingsSection>
+              )}
+              <SettingsSwitch
+                label={t("settings.encryptLabel")}
+                hint={t("settings.encryptHint")}
+                value={storeSettings.encryptAtRest}
+                disabled={savingAny}
+                onValueChange={(encryptAtRest) => storeSettingsMutation.mutate({ encryptAtRest })}
+              />
+            </SettingsCard>
+          </SettingsSection>
+        </>
+      )}
     </ScrollView>
   );
 }

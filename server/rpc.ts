@@ -9,6 +9,8 @@ import {
   feedbackMemoryRpc,
   generateHostSyncKeyRpc,
   getHostSyncStatusRpc,
+  preparePairingRpc,
+  previewHostSyncRpc,
   getScheduleStatusesRpc,
   getStateRpc,
   getWorkspaceMemoriesRpc,
@@ -21,7 +23,6 @@ import {
   runSlashCommandRpc,
   searchMemoriesRpc,
   setComposerModeRpc,
-  setHostSyncKeyRpc,
   updateStoreSettingsRpc,
   updateSummaryRpc,
   type MemoryTimelineNotice,
@@ -421,7 +422,20 @@ export function registerMemoryRpcs(options: {
         suggestedListenHosts: [],
       };
     }
+    await hostSync.waitForReconcile();
     return hostSync.getStatus();
+  });
+
+  server.handle(previewHostSyncRpc, async ({ peer }, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    if (!hostSync) throw new Error("Host sync service is not initialized.");
+    return hostSync.preview(peer, paseo);
+  });
+
+  server.handle(preparePairingRpc, async ({ peerUrl, pairingKey }, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    if (!hostSync) throw new Error("Host sync service is not initialized.");
+    return hostSync.preparePairing(peerUrl, pairingKey);
   });
 
   server.handle(generateHostSyncKeyRpc, async (_input, { paseo }) => {
@@ -430,14 +444,6 @@ export function registerMemoryRpcs(options: {
       throw new Error("Host sync service is not initialized.");
     }
     return hostSync.generatePairingKey();
-  });
-
-  server.handle(setHostSyncKeyRpc, async ({ pairingKey }, { paseo }) => {
-    onPaseoObserved?.(paseo);
-    if (!hostSync) {
-      throw new Error("Host sync service is not initialized.");
-    }
-    return hostSync.setPairingKey(pairingKey);
   });
 
   server.handle(runHostSyncNowRpc, async (_input, { paseo }) => {

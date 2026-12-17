@@ -71,16 +71,59 @@ export const MemoryScheduleListSchema = z
     }
   });
 
+// Also applied by the settings service, so mis-pasted invitations never land in JSON.
+export const PeerUrlSchema = z
+  .string()
+  .trim()
+  .max(512)
+  .refine((value) => {
+    if (!value) return true;
+    if (!/^https?:\/\//i.test(value) || /[?#\s]|pmem-sync:|[A-Za-z0-9_-]{43}/i.test(value))
+      return false;
+    try {
+      const url = new URL(value);
+      return !!url.hostname && !url.username && !url.password;
+    } catch {
+      return false;
+    }
+  }, "Enter an HTTP(S) address without credentials. Paste invites in the pairing field.");
+
+export const ProjectAliasSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(32)
+  .regex(/^[a-zA-Z0-9_\-\u4e00-\u9fff]+$/);
+
 export const HostSyncSettingsSchema = z.object({
   enabled: z.boolean().default(false),
   listenEnabled: z.boolean().default(false),
-  listenHost: z.string().trim().min(1).max(128).default("127.0.0.1"),
+  listenHost: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^(localhost|[0-9.]+|\[?[a-f0-9:]+\]?)$/i)
+    .default("127.0.0.1"),
   listenPort: z.number().int().min(1024).max(65535).default(38421),
-  peerUrl: z.string().trim().max(512).default(""),
+  peerUrl: PeerUrlSchema.default(""),
+  pairingTicket: z.string().uuid().optional(),
+  compactShared: z.boolean().optional(),
+  projectLinks: z
+    .record(z.string().max(128), ProjectAliasSchema)
+    .refine(
+      (links) => new Set(Object.values(links)).size === Object.keys(links).length,
+      "Use a different alias for each local project.",
+    )
+    .optional(),
   autoSyncEnabled: z.boolean().default(false),
   intervalHours: z.number().int().min(1).max(720).default(4),
 });
 export type HostSyncSettings = z.infer<typeof HostSyncSettingsSchema>;
+
+export function compactsSharedMemories(config: HostSyncSettings): boolean {
+  return !config.enabled || (config.compactShared ?? (config.listenEnabled || !config.peerUrl));
+}
 
 export const DEFAULT_HOST_SYNC_SETTINGS: HostSyncSettings = {
   enabled: false,
@@ -106,7 +149,7 @@ export type PersonalMemoryPluginSettings = z.infer<typeof PersonalMemorySettings
 export const personalMemorySettings = defineSettings({
   id: "personal-memory",
   scope: "host",
-  version: 7,
+  version: 8,
   schema: PersonalMemorySettingsSchema,
   migrate(values) {
     if (!values || typeof values !== "object") return {};
@@ -117,7 +160,12 @@ export const personalMemorySettings = defineSettings({
       ? deduplicateSchedulesById(rawArray.data)
       : DEFAULT_MEMORY_SCHEDULES.map((item) => ({ ...item }));
 
-    const parsedHostSync = HostSyncSettingsSchema.safeParse(old.hostSync);
+    const oldSync = old.hostSync as Record<string, unknown> | undefined;
+    const parsedHostSync = HostSyncSettingsSchema.safeParse(
+      oldSync && !PeerUrlSchema.safeParse(oldSync.peerUrl ?? "").success
+        ? { ...oldSync, peerUrl: "", autoSyncEnabled: false }
+        : oldSync,
+    );
     const hostSync = parsedHostSync.success
       ? parsedHostSync.data
       : { ...DEFAULT_HOST_SYNC_SETTINGS };

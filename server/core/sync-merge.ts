@@ -1,5 +1,8 @@
 import { z } from "zod";
+import { HostSyncRunStatsSchema } from "../../shared/contracts";
 import {
+  HostSyncRetirementSchema,
+  type HostSyncRetirement,
   HostSyncTombstoneSchema,
   MemoryCategorySchema,
   MemoryOriginSchema,
@@ -54,6 +57,8 @@ export const HostSyncPayloadV3Schema = z.object({
   capturedAt: z.string(),
   details: z.array(HostSyncDetailSchema).max(5000),
   tombstones: z.array(HostSyncTombstoneSchema).max(20000),
+  retirements: z.array(HostSyncRetirementSchema).max(20000).optional(),
+  receipt: HostSyncRunStatsSchema.optional(),
 });
 export type HostSyncPayloadV3 = z.infer<typeof HostSyncPayloadV3Schema>;
 
@@ -69,8 +74,20 @@ export function compareSyncVersions(a: MemorySyncVersion, b: MemorySyncVersion):
   return a.replicaId < b.replicaId ? -1 : 1;
 }
 
+// Legacy entries predate replicaIds. The fallback must be the same on every host.
+export function sharedVersion(
+  entry: { syncVersion?: MemorySyncVersion; syncOrigin?: MemorySyncOrigin },
+  hostId: string,
+): MemorySyncVersion {
+  return entry.syncVersion ?? { counter: 1, replicaId: entry.syncOrigin?.hostId ?? hostId };
+}
+
 export function isRemoteProjectKey(projectKey: string | null | undefined): projectKey is string {
   return typeof projectKey === "string" && projectKey.trim().startsWith("remote:");
+}
+
+function isLinkedProjectKey(key: string | undefined): key is string {
+  return key !== undefined && (key.startsWith("manual:") || isRemoteProjectKey(key));
 }
 
 export function isDetailShareableAcrossHosts(detail: {
@@ -101,14 +118,17 @@ export interface ProjectKeyRegistry {
 
 export function buildProjectKeyRegistry(
   projects: ReadonlyArray<{ projectId: string; projectKey?: string | null }>,
+  links?: Readonly<Record<string, string>>,
 ): ProjectKeyRegistry {
   const projectKeyById = new Map<string, string>();
   const buckets = new Map<string, string[]>();
 
   for (const project of projects) {
     const id = project.projectId.trim();
-    const key = project.projectKey?.trim();
-    if (!id || !isRemoteProjectKey(key)) continue;
+    const remote = project.projectKey?.trim();
+    const alias = links?.[id];
+    const key = isRemoteProjectKey(remote) ? remote : alias ? "manual:" + alias : undefined;
+    if (!id || !key) continue;
     projectKeyById.set(id, key);
     const list = buckets.get(key);
     if (list) {
@@ -129,13 +149,16 @@ export function buildOutboundHostSyncPayload(input: {
   hostId: string;
   details: readonly MemoryDetail[];
   deletionTombstones: Readonly<Record<string, HostSyncTombstone>>;
+  retirements: Readonly<Record<string, HostSyncRetirement>>;
   projectKeyById: ReadonlyMap<string, string>;
   capturedAt: string;
 }): {
   payload: HostSyncPayloadV3;
   excludedSensitiveCount: number;
+  skippedLocalProjectMemories: number;
 } {
   const outboundDetails: HostSyncDetail[] = [];
+  let skippedLocalProjectMemories = 0;
   let excludedSensitiveCount = 0;
 
   for (const detail of input.details) {
@@ -155,11 +178,13 @@ export function buildOutboundHostSyncPayload(input: {
       const localId = detail.scope.id?.trim();
       if (!localId) continue;
       const mappedKey = input.projectKeyById.get(localId);
-      if (!isRemoteProjectKey(mappedKey)) {
+      if (!isLinkedProjectKey(mappedKey)) {
+        skippedLocalProjectMemories++;
         continue;
       }
       // Guard against repo remote mutation: if this memory was originally bound to another projectKey, do NOT republish to the new remote
       if (detail.syncProjectKey && detail.syncProjectKey !== mappedKey) {
+        skippedLocalProjectMemories++;
         continue;
       }
       syncScope = { type: "project", projectKey: mappedKey };
@@ -174,10 +199,7 @@ export function buildOutboundHostSyncPayload(input: {
       continue;
     }
 
-    const version: MemorySyncVersion = detail.syncVersion ?? {
-      counter: 1,
-      replicaId: input.replicaId,
-    };
+    const version = sharedVersion(detail, input.hostId);
 
     outboundDetails.push({
       syncOrigin,
@@ -188,7 +210,7 @@ export function buildOutboundHostSyncPayload(input: {
       category: detail.category,
       keywords: detail.keywords.slice(0, 12),
       origin: detail.origin,
-      status: detail.status,
+      status: detail.locallyExpired && detail.status === "expired" ? "active" : detail.status,
       importance: detail.importance,
       confidence: detail.confidence,
       createdAt: detail.createdAt,
@@ -210,8 +232,10 @@ export function buildOutboundHostSyncPayload(input: {
       capturedAt: input.capturedAt,
       details: outboundDetails,
       tombstones: Object.values(input.deletionTombstones),
+      retirements: Object.values(input.retirements),
     },
     excludedSensitiveCount,
+    skippedLocalProjectMemories,
   };
 }
 
@@ -240,6 +264,8 @@ export interface HostSyncMergePlan {
   nextClock: number;
   nextDeletionTombstones: Record<string, HostSyncTombstone>;
   nextSuppressedVersions: Record<string, MemorySyncVersion>;
+  nextRetirements: Record<string, HostSyncRetirement>;
+  retire: Array<{ id: string; record: HostSyncRetirement }>;
   deleteLocalIds: string[];
   creates: HostSyncMergeActionCreate[];
   updates: HostSyncMergeActionUpdate[];
@@ -261,6 +287,7 @@ export function planHostSyncMerge(input: {
   localDetails: readonly MemoryDetail[];
   localDeletionTombstones: Readonly<Record<string, HostSyncTombstone>>;
   localSuppressedVersions: Readonly<Record<string, MemorySyncVersion>>;
+  localRetirements: Readonly<Record<string, HostSyncRetirement>>;
   incoming: HostSyncPayloadV3;
   projectIdsByKey: ReadonlyMap<string, readonly string[]>;
 }): HostSyncMergePlan {
@@ -282,6 +309,21 @@ export function planHostSyncMerge(input: {
     delete nextSuppressedVersions[key];
   }
 
+  // A host that was offline past GC still needs the replacement decision, not the old body.
+  const nextRetirements = { ...input.localRetirements };
+  const retire: HostSyncMergePlan["retire"] = [];
+  for (const record of input.incoming.retirements ?? []) {
+    const key = memorySyncOriginKey(record.syncOrigin);
+    nextClock = Math.max(nextClock, record.version.counter);
+    if (
+      !nextRetirements[key] ||
+      compareSyncVersions(record.version, nextRetirements[key].version) > 0
+    ) {
+      nextRetirements[key] = record;
+    }
+  }
+  for (const key of Object.keys(nextDeletionTombstones)) delete nextRetirements[key];
+
   // 2. Delete any local shared entries hit by a cross-host deletion tombstone
   const localByOriginKey = new Map<string, MemoryDetail>();
   const deleteLocalIds: string[] = [];
@@ -291,6 +333,15 @@ export function planHostSyncMerge(input: {
     if (nextDeletionTombstones[key]) {
       deleteLocalIds.push(local.id);
       continue;
+    }
+    const record = nextRetirements[key];
+    if (record) {
+      const cmp = compareSyncVersions(record.version, sharedVersion(local, input.localHostId));
+      if (cmp > 0 || (cmp === 0 && local.status !== "superseded")) {
+        retire.push({ id: local.id, record });
+      } else if (cmp < 0) {
+        delete nextRetirements[key];
+      }
     }
     localByOriginKey.set(key, local);
   }
@@ -321,7 +372,7 @@ export function planHostSyncMerge(input: {
       targetScope = { type: "global" };
     } else {
       const pKey = incomingDetail.scope.projectKey;
-      if (!isRemoteProjectKey(pKey)) continue;
+      if (!isLinkedProjectKey(pKey)) continue;
       const localMatches = input.projectIdsByKey.get(pKey) ?? [];
       if (localMatches.length === 0) {
         unmatchedKeys.add(pKey);
@@ -335,6 +386,11 @@ export function planHostSyncMerge(input: {
       targetProjectKey = pKey;
     }
 
+    const retired = nextRetirements[originKey];
+    if (retired) {
+      if (compareSyncVersions(incomingDetail.version, retired.version) <= 0) continue;
+      delete nextRetirements[originKey];
+    }
     const existing = localByOriginKey.get(originKey);
     if (!existing) {
       const suppressed = nextSuppressedVersions[originKey];
@@ -355,10 +411,7 @@ export function planHostSyncMerge(input: {
       continue;
     }
 
-    const localVersion: MemorySyncVersion = existing.syncVersion ?? {
-      counter: 1,
-      replicaId: existing.syncOrigin?.hostId ?? input.localReplicaId,
-    };
+    const localVersion = sharedVersion(existing, input.localHostId);
     const cmp = compareSyncVersions(incomingDetail.version, localVersion);
     const incomingWinsContent = cmp > 0;
     const mergedVersion = incomingWinsContent ? incomingDetail.version : localVersion;
@@ -400,6 +453,8 @@ export function planHostSyncMerge(input: {
     nextClock,
     nextDeletionTombstones,
     nextSuppressedVersions,
+    nextRetirements,
+    retire,
     deleteLocalIds,
     creates,
     updates,

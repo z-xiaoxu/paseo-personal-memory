@@ -1,15 +1,11 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  hkdfSync,
-  randomBytes,
-} from "node:crypto";
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
   ensurePrivateRootDir,
   readPrivateFileUtf8Sync,
+  removePrivateFileSync,
   resolvePrivateRootDirReadOnly,
   writePrivateFileAtomicSync,
 } from "./private-files";
@@ -55,6 +51,15 @@ export function parseHostSyncPairingKey(raw: string): Buffer {
   return decoded;
 }
 
+const PendingPairings = z.array(
+  z.object({
+    ticket: z.string().uuid(),
+    peerUrl: z.string(),
+    key: z.string(),
+    createdAt: z.number(),
+  }),
+);
+
 export class HostSyncKeyStore {
   private readonly rootDir: string;
   private readonly keyPath: string;
@@ -87,6 +92,43 @@ export class HostSyncKeyStore {
     const target = path.join(canonicalRoot, SYNC_KEY_FILENAME);
     writePrivateFileAtomicSync(target, `${parsed.toString("base64url")}\n`, canonicalRoot);
     return parsed;
+  }
+
+  // Only an opaque ticket goes into the host settings. An unsuccessful settings save
+  // leaves the current sync.key intact. A restart can finish a committed pairing.
+  private pendingPairings() {
+    const file = this.keyPath + ".pending";
+    return existsSync(file)
+      ? PendingPairings.parse(JSON.parse(readPrivateFileUtf8Sync(this.rootDir, file)))
+      : [];
+  }
+
+  stage(peerUrl: string, pairingKey: string): string {
+    const ticket = randomUUID();
+    const createdAt = Date.now();
+    // Two open settings screens may verify different peers before either saves.
+    const pending = this.pendingPairings().filter((item) => createdAt - item.createdAt < 300_000);
+    pending.push({
+      ticket,
+      peerUrl,
+      createdAt,
+      key: parseHostSyncPairingKey(pairingKey).toString("base64url"),
+    });
+    writePrivateFileAtomicSync(this.keyPath + ".pending", JSON.stringify(pending), this.rootDir);
+    return ticket;
+  }
+
+  activate(ticket: string, peerUrl: string): void {
+    const pending = this.pendingPairings();
+    const stage = pending.find((item) => item.ticket === ticket);
+    if (!stage) return;
+    if (stage.peerUrl !== peerUrl)
+      throw new Error("Pairing address changed. Verify the invitation again.");
+    this.writePairingKey(stage.key);
+    const other = pending.filter((item) => item !== stage);
+    const file = this.keyPath + ".pending";
+    if (other.length) writePrivateFileAtomicSync(file, JSON.stringify(other), this.rootDir);
+    else removePrivateFileSync(this.rootDir, file);
   }
 
   generateAndPersist(): string {

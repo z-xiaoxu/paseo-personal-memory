@@ -78,6 +78,8 @@ import {
 import {
   buildOutboundHostSyncPayload,
   planHostSyncMerge,
+  isDetailShareableAcrossHosts,
+  sharedVersion,
   type HostSyncPayloadV3,
 } from "./sync-merge";
 import { relativeMemoryDocumentPath, summarizeMemoryContent } from "./total-document";
@@ -1098,7 +1100,11 @@ export class MemoryStore {
               delete entry.syncProjectKey;
             }
           }
-          if (edit.status !== undefined) entry.status = edit.status;
+          if (edit.status !== undefined) {
+            entry.status = edit.status;
+            if (edit.status === "expired") entry.locallyExpired = true;
+            else delete entry.locallyExpired;
+          }
           if (edit.importance !== undefined) entry.importance = edit.importance;
           if (edit.validUntil !== undefined) entry.validUntil = edit.validUntil;
           if (edit.sensitive !== undefined) entry.sensitive = edit.sensitive;
@@ -1211,7 +1217,11 @@ export class MemoryStore {
           ) {
             entry.status = "disputed";
           }
-          if (entry.status !== prevStatus) {
+          if (
+            entry.status !== prevStatus ||
+            (entry.locallyExpired && input.feedback.value === "outdated")
+          ) {
+            delete entry.locallyExpired;
             entry.syncVersion = this.nextHostSyncVersionUnlocked();
           }
           entry.updatedAt = ts;
@@ -1370,6 +1380,7 @@ export class MemoryStore {
             current.importance = nextImportance;
             current.validUntil = nextValidUntil;
             current.sensitive = nextSensitive;
+            current.syncVersion = this.nextHostSyncVersionUnlocked();
             // Preserve `contentUpdatedAt` so duplicate saves never reset TTL/recency
             if (!current.contentUpdatedAt) {
               current.contentUpdatedAt = current.createdAt;
@@ -1703,6 +1714,25 @@ export class MemoryStore {
         const allAgents: string[] = [];
         const allRefs: MemorySourceRef[] = [];
         const allKeywords: string[] = [...group.keywords];
+        // Hosts assign different local IDs. Derive the shared identity from the same source
+        // revisions before changing their versions. The normal version order picks one summary.
+        const revisions = sourceEntries
+          .map((s) => {
+            const origin = s.syncOrigin ?? { hostId: this.catalog.hostId, memoryId: s.id };
+            const version = sharedVersion(s, this.catalog.hostId);
+            return JSON.stringify([
+              origin.hostId,
+              origin.memoryId,
+              version.counter,
+              version.replicaId,
+            ]);
+          })
+          .sort();
+        const mergeOrigin = {
+          hostId: "compaction-v1",
+          memoryId: createHash("sha256").update(JSON.stringify(revisions)).digest("hex"),
+        };
+        if (new Set(sourceEntries.map((s) => s.syncProjectKey)).size > 1) continue;
 
         for (const src of sourceEntries) {
           src.status = "superseded";
@@ -1726,15 +1756,8 @@ export class MemoryStore {
         }
 
         const newId = this.generateNonCollidingId();
-        const uniqueProjectKeys = uniqueStrings(
-          sourceEntries
-            .map((s) => s.syncProjectKey ?? "")
-            .filter((k) => k.length > 0),
-        );
         const inheritedProjectKey =
-          normalizedScope.type === "project" && uniqueProjectKeys.length === 1
-            ? uniqueProjectKeys[0]
-            : undefined;
+          normalizedScope.type === "project" ? sourceEntries[0]?.syncProjectKey : undefined;
         const mergedEntry: MemoryCatalogDetail = {
           id: newId,
           title: cleanTitle,
@@ -1760,7 +1783,7 @@ export class MemoryStore {
           lastUsedAt: lastUsedAtMax,
           sensitive: sourceEntries.some((s) => s.sensitive),
           encrypted: this.catalog.settings.encryptAtRest,
-          syncOrigin: { hostId: this.catalog.hostId, memoryId: newId },
+          syncOrigin: mergeOrigin,
           syncVersion: this.nextHostSyncVersionUnlocked(),
           ...(inheritedProjectKey ? { syncProjectKey: inheritedProjectKey } : {}),
         };
@@ -2038,6 +2061,7 @@ export class MemoryStore {
         peerMaxInboundSeq: {},
         deletionTombstones: {},
         localSuppressedVersions: {},
+        retirements: {},
       };
     }
     return this.catalog.hostSyncState;
@@ -2045,7 +2069,7 @@ export class MemoryStore {
 
   private nextHostSyncVersionUnlocked(): MemorySyncVersion {
     const hs = this.ensureHostSyncStateUnlocked();
-    hs.clock += 1;
+    hs.clock = Math.max(1, hs.clock) + 1;
     return {
       counter: hs.clock,
       replicaId: hs.replicaId,
@@ -2064,6 +2088,7 @@ export class MemoryStore {
       deletedBy: hs.replicaId,
     };
     delete hs.localSuppressedVersions[key];
+    delete hs.retirements[key];
   }
 
   getHostSyncReplicaId(): string {
@@ -2100,6 +2125,7 @@ export class MemoryStore {
   buildHostSyncOutboundPayload(projectKeyById: ReadonlyMap<string, string>): {
     replicaId: string;
     payload: HostSyncPayloadV3;
+    skippedLocalProjectMemories: number;
     excludedSensitiveCount: number;
   } {
     return this.readConsistentSnapshot(() => {
@@ -2114,12 +2140,14 @@ export class MemoryStore {
         hostId: this.catalog.hostId,
         details,
         deletionTombstones: hs?.deletionTombstones ?? {},
+        retirements: hs?.retirements ?? {},
         projectKeyById,
         capturedAt: nowIso(),
       });
       return {
         replicaId,
         payload: built.payload,
+        skippedLocalProjectMemories: built.skippedLocalProjectMemories,
         excludedSensitiveCount: built.excludedSensitiveCount,
       };
     });
@@ -2141,6 +2169,7 @@ export class MemoryStore {
     excludedSensitiveCount: number;
     changed: boolean;
     state: MemoryState;
+    skippedLocalProjectMemories: number;
     outboundPayload: HostSyncPayloadV3;
     localReplicaId: string;
   } {
@@ -2174,6 +2203,7 @@ export class MemoryStore {
           localDetails: materializedLocal,
           localDeletionTombstones: hs.deletionTombstones,
           localSuppressedVersions: hs.localSuppressedVersions,
+          localRetirements: hs.retirements,
           incoming: input.incoming,
           projectIdsByKey: input.projectIdsByKey,
         });
@@ -2181,6 +2211,7 @@ export class MemoryStore {
         hs.clock = plan.nextClock;
         hs.deletionTombstones = plan.nextDeletionTombstones;
         hs.localSuppressedVersions = plan.nextSuppressedVersions;
+        hs.retirements = plan.nextRetirements;
 
         let touchedGlobal = false;
         let mutated = false;
@@ -2216,6 +2247,16 @@ export class MemoryStore {
           mutated = true;
         }
 
+        for (const { id, record } of plan.retire) {
+          const target = this.catalog.details.find((d) => d.id === id)!;
+          target.status = "superseded";
+          delete target.locallyExpired;
+          target.syncVersion = record.version;
+          target.updatedAt = record.updatedAt;
+          if (target.scope.type === "global") touchedGlobal = true;
+          mutated = true;
+        }
+
         // 2. Apply updates to existing entries
         for (const upd of plan.updates) {
           const target = this.catalog.details.find((d) => d.id === upd.localId);
@@ -2235,6 +2276,7 @@ export class MemoryStore {
             target.keywords = uniqueStrings(upd.detail.keywords).slice(0, 12);
             target.origin = upd.detail.origin;
             target.status = upd.detail.status;
+            delete target.locallyExpired;
             target.importance = upd.detail.importance;
             target.confidence = upd.detail.confidence;
             target.updatedAt = upd.detail.updatedAt;
@@ -2306,13 +2348,14 @@ export class MemoryStore {
           hostId: this.catalog.hostId,
           details: nextState.details,
           deletionTombstones: hs.deletionTombstones,
+          retirements: hs.retirements,
           projectKeyById: input.projectKeyById,
           capturedAt: nowIso(),
         });
 
         return {
           importedCount: plan.creates.length,
-          updatedCount: plan.updates.length,
+          updatedCount: plan.updates.length + plan.retire.length,
           deletedCount: plan.deleteLocalIds.length,
           skippedUnmatchedProjects: plan.skippedUnmatchedProjects,
           skippedAmbiguousProjects: plan.skippedAmbiguousProjects,
@@ -2320,6 +2363,7 @@ export class MemoryStore {
             plan.excludedSensitiveCount + outboundBuilt.excludedSensitiveCount,
           changed: mutated,
           state: nextState,
+          skippedLocalProjectMemories: outboundBuilt.skippedLocalProjectMemories,
           outboundPayload: outboundBuilt.payload,
           localReplicaId: hs.replicaId,
         };
@@ -2597,6 +2641,7 @@ export class MemoryStore {
         const lastActiveMs = memoryLastActiveMs(entry);
         if (lastActiveMs > 0 && nowMs - lastActiveMs >= effectiveRetentionDays * 86_400_000) {
           entry.status = "expired";
+          entry.locallyExpired = true;
           entry.updatedAt = ts;
           expiredCount += 1;
           if (entry.scope.type === "global") touchedGlobal = true;
@@ -2604,7 +2649,7 @@ export class MemoryStore {
       }
     }
 
-    // 1.5. Deterministic exact-content deduplication within the same scope (keeps highest-value entry, supersedes duplicates)
+    // 1.5. Deterministic exact-content deduplication within the same scope
     const activeByScopeDigest = new Map<string, MemoryCatalogDetail[]>();
     for (const entry of this.catalog.details) {
       if (entry.status !== "active") continue;
@@ -2613,7 +2658,15 @@ export class MemoryStore {
       const normalizedBody = normalizeContent(body);
       if (!normalizedBody) continue;
       const digest = createHash("sha256").update(normalizedBody, "utf8").digest("hex");
-      const key = `${memoryScopeKey(entry.scope)}::${entry.validUntil ?? ""}::${digest}`;
+      // Never fold private keywords or a different project binding into a shareable record.
+      const shareable = isDetailShareableAcrossHosts({ ...entry, content: body });
+      const key = JSON.stringify([
+        memoryScopeKey(entry.scope),
+        entry.syncProjectKey,
+        entry.validUntil,
+        shareable,
+        digest,
+      ]);
       const bucket = activeByScopeDigest.get(key);
       if (bucket) {
         bucket.push(entry);
@@ -2623,11 +2676,15 @@ export class MemoryStore {
     }
     for (const bucket of activeByScopeDigest.values()) {
       if (bucket.length < 2) continue;
+      // Independently computed LRU scores can pick opposite winners and revive both copies.
+      // Choose the same origin on both hosts, then roll up priority and usage below.
+      const stableKey = (entry: MemoryCatalogDetail) =>
+        memorySyncOriginKey(entry.syncOrigin ?? { hostId: this.catalog.hostId, memoryId: entry.id });
       bucket.sort((a, b) => {
-        const scoreDiff =
-          computeMemoryRetentionScore(b, nowMs) - computeMemoryRetentionScore(a, nowMs);
-        if (scoreDiff !== 0) return scoreDiff;
-        return b.updatedAt.localeCompare(a.updatedAt);
+        if (a.createdAt !== b.createdAt) return a.createdAt > b.createdAt ? -1 : 1;
+        const left = stableKey(a);
+        const right = stableKey(b);
+        return left === right ? 0 : left < right ? -1 : 1;
       });
       const keeper = bucket[0]!;
       let mergedAnyDup = false;
@@ -2638,6 +2695,8 @@ export class MemoryStore {
         dup.syncVersion = this.nextHostSyncVersionUnlocked();
         keeper.keywords = uniqueStrings([...keeper.keywords, ...dup.keywords]).slice(0, 12);
         keeper.sourceAgentIds = uniqueStrings([...keeper.sourceAgentIds, ...dup.sourceAgentIds]);
+        keeper.importance = Math.max(keeper.importance, dup.importance);
+        keeper.confidence = Math.max(keeper.confidence, dup.confidence);
         keeper.useCount += dup.useCount;
         keeper.helpfulCount += dup.helpfulCount;
         keeper.unhelpfulCount += dup.unhelpfulCount;
@@ -2663,6 +2722,7 @@ export class MemoryStore {
       for (let i = 0; i < excess && i < scored.length; i += 1) {
         const victim = scored[i]!.entry;
         victim.status = "expired";
+        victim.locallyExpired = true;
         victim.updatedAt = ts;
         evictedCount += 1;
         if (victim.scope.type === "global") touchedGlobal = true;
@@ -2709,10 +2769,21 @@ export class MemoryStore {
           // Record local GC suppression WITHOUT creating a cross-host deletion tombstone
           // so local LRU/TTL eviction never deletes memories on larger peer hosts!
           const hostSync = this.ensureHostSyncStateUnlocked();
-          hostSync.localSuppressedVersions[originKey] = entry.syncVersion ?? {
-            counter: 1,
-            replicaId: hostSync.replicaId,
-          };
+          const version = sharedVersion(entry, this.catalog.hostId);
+          hostSync.localSuppressedVersions[originKey] = version;
+          if (
+            entry.status === "superseded" &&
+            entry.syncVersion &&
+            (entry.scope.type === "global" || entry.scope.type === "project") &&
+            !hostSync.deletionTombstones[originKey] &&
+            !entry.sensitive
+          ) {
+            hostSync.retirements[originKey] = {
+              syncOrigin: origin,
+              version,
+              updatedAt: entry.updatedAt,
+            };
+          }
         } else {
           remaining.push(entry);
         }
@@ -2769,12 +2840,21 @@ export class MemoryStore {
     scope: MemoryScope,
   ): number {
     const targetKey = memoryScopeKey(scope);
+    const shareable = isDetailShareableAcrossHosts({
+      title,
+      content,
+      keywords: input.keywords,
+      sensitive: input.sensitive ?? false,
+    });
+    const matchesPrivacy = (entry: MemoryCatalogDetail, body = this.readDetailContent(entry.id)) =>
+      body !== null && shareable === isDetailShareableAcrossHosts({ ...entry, content: body });
     if (input.id) {
       const idx = this.catalog.details.findIndex(
         (entry) =>
           entry.id === input.id &&
           effectiveMemoryStatus(entry) === "active" &&
-          memoryScopeKey(entry.scope) === targetKey,
+          memoryScopeKey(entry.scope) === targetKey &&
+          matchesPrivacy(entry),
       );
       if (idx >= 0) return idx;
     }
@@ -2792,7 +2872,8 @@ export class MemoryStore {
         const existingNorm = normalizeContent(existingBody);
         if (!existingNorm) return false;
         return (
-          createHash("sha256").update(existingNorm, "utf8").digest("hex") === incomingDigest
+          createHash("sha256").update(existingNorm, "utf8").digest("hex") === incomingDigest &&
+          matchesPrivacy(entry, existingBody)
         );
       });
       if (sameContentIdx >= 0) return sameContentIdx;
@@ -2803,7 +2884,8 @@ export class MemoryStore {
         effectiveMemoryStatus(entry) === "active" &&
         entry.category === input.category &&
         memoryScopeKey(entry.scope) === targetKey &&
-        normalizeTopic(entry.title) === normalizeTopic(title),
+        normalizeTopic(entry.title) === normalizeTopic(title) &&
+        matchesPrivacy(entry),
     );
   }
 

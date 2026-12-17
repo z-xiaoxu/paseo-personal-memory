@@ -1,15 +1,27 @@
-import type { HostSyncRunStats, HostSyncStatus } from "../../shared/contracts";
-import { DEFAULT_HOST_SYNC_SETTINGS, type HostSyncSettings } from "../../shared/settings";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  SyncPreviewSchema,
+  type HostSyncRunStats,
+  type HostSyncStatus,
+  type SyncPreview,
+} from "../../shared/contracts";
+import {
+  compactsSharedMemories,
+  DEFAULT_HOST_SYNC_SETTINGS,
+  type HostSyncSettings,
+} from "../../shared/settings";
 import {
   decryptHostSyncEnvelope,
   encryptHostSyncEnvelope,
   HostSyncKeyStore,
+  parseHostSyncPairingKey,
   type EncryptedHostSyncEnvelope,
 } from "../core/sync-crypto";
 import {
   buildProjectKeyRegistry,
   HostSyncPayloadV3Schema,
-  type ProjectKeyRegistry,
+  isRemoteProjectKey,
 } from "../core/sync-merge";
 import type { PaseoApi } from "../paseo-types";
 import type { MemoryService } from "./memory-service";
@@ -47,6 +59,11 @@ function isNetworkUnavailableError(err: unknown): boolean {
   return /timed out|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|ECONNRESET/i.test(msg);
 }
 
+const ProbeSchema = z.object({
+  kind: z.literal("check-connection"),
+  challenge: z.string().uuid(),
+});
+
 function formatSyncSummary(stats: HostSyncRunStats): string {
   const parts = [
     `imported ${stats.importedCount}`,
@@ -62,6 +79,9 @@ function formatSyncSummary(stats: HostSyncRunStats): string {
   if (stats.excludedSensitiveCount > 0) {
     parts.push(`${stats.excludedSensitiveCount} sensitive excluded`);
   }
+  if (stats.skippedLocalProjectMemories)
+    parts.push(stats.skippedLocalProjectMemories + " local project memories excluded");
+  if (stats.projectsUnavailable) parts.push("project directory unavailable");
   return `Sync complete: ${parts.join(", ")}.`;
 }
 
@@ -83,6 +103,8 @@ export class HostSyncService {
   private lastSummary: string | null = null;
   private lastError: string | null = null;
   private lastStats: HostSyncRunStats | null = null;
+  private peerStats: HostSyncRunStats | null = null;
+  private lastAttemptMs = 0;
   private lifecycleChain: Promise<void> = Promise.resolve();
 
   constructor(options: HostSyncServiceOptions) {
@@ -99,6 +121,25 @@ export class HostSyncService {
 
   applySettings(nextConfig: HostSyncSettings): void {
     if (this.stopped) return;
+    if (!nextConfig.enabled) this.activeAbort?.abort();
+    if (nextConfig.pairingTicket) {
+      try {
+        this.keyStore.activate(nextConfig.pairingTicket, nextConfig.peerUrl);
+      } catch (err) {
+        this.lastError = err instanceof Error ? err.message : String(err);
+        return;
+      }
+    }
+    if (
+      this.config.peerUrl !== nextConfig.peerUrl ||
+      this.config.pairingTicket !== nextConfig.pairingTicket
+    ) {
+      this.activeAbort?.abort();
+      this.lastError = null;
+      this.lastAttemptMs = 0;
+      this.lastStats = this.peerStats = null;
+      this.lastSummary = null;
+    }
     this.config = { ...nextConfig };
     this.lifecycleChain = this.lifecycleChain
       .then(() => this.reconcileListenerAndTimer())
@@ -133,8 +174,8 @@ export class HostSyncService {
       lastSummary: this.lastSummary,
       lastError: this.lastError,
       lastStats: this.lastStats,
-      nextScheduledAt:
-        this.nextDueAtMs !== null ? new Date(this.nextDueAtMs).toISOString() : null,
+      peerStats: this.peerStats,
+      nextScheduledAt: this.nextDueAtMs !== null ? new Date(this.nextDueAtMs).toISOString() : null,
       suggestedListenHosts: detectSuggestedListenHosts(),
     };
   }
@@ -184,7 +225,7 @@ export class HostSyncService {
 
     const intervalMs = Math.max(1, this.config.intervalHours) * 3_600_000;
     const now = Date.now();
-    const lastMs = this.lastSyncAt ? Date.parse(this.lastSyncAt) : NaN;
+    const lastMs = Math.max(this.lastAttemptMs, this.lastSyncAt ? Date.parse(this.lastSyncAt) : 0);
     const dueMs =
       Number.isFinite(lastMs) && lastMs > 0
         ? Math.max(now + 15_000, lastMs + intervalMs)
@@ -203,7 +244,11 @@ export class HostSyncService {
     if (this.stopped) return;
     const now = Date.now();
     if (this.nextDueAtMs !== null && this.nextDueAtMs > now + 500) {
-      this.armTimer();
+      this.wakeTimer = setTimeout(
+        () => void this.onTimerWake(),
+        Math.min(MAX_TIMEOUT_MS, this.nextDueAtMs - now),
+      );
+      this.wakeTimer.unref?.();
       return;
     }
     try {
@@ -212,8 +257,7 @@ export class HostSyncService {
       console.error("[personal-memory] Scheduled host sync failed:", err);
     } finally {
       if (!this.stopped) {
-        const intervalMs = Math.max(1, this.config.intervalHours) * 3_600_000;
-        this.nextDueAtMs = Date.now() + intervalMs;
+        this.lastAttemptMs = Date.now();
         this.armTimer();
       }
     }
@@ -239,21 +283,101 @@ export class HostSyncService {
     this.armTimer();
   }
 
-  private async resolveLocalProjectRegistry(overridePaseo?: PaseoApi): Promise<ProjectKeyRegistry> {
+  private async resolveLocalProjectRegistry(overridePaseo?: PaseoApi) {
     const paseo = overridePaseo ?? this.getPaseo();
-    if (!paseo?.projects?.list) {
-      return buildProjectKeyRegistry([]);
-    }
+    const unavailable = { ...buildProjectKeyRegistry([]), unavailable: true, directories: [] };
+    if (!paseo?.projects?.list) return unavailable;
     try {
-      const res = await paseo.projects.list();
-      const projects = (res?.projects ?? []) as ReadonlyArray<{
-        projectId: string;
-        projectKey?: string | null;
-      }>;
-      return buildProjectKeyRegistry(projects);
-    } catch {
-      return buildProjectKeyRegistry([]);
+      const { projects } = await paseo.projects.list();
+      return {
+        ...buildProjectKeyRegistry(projects, this.config.projectLinks),
+        unavailable: false,
+        directories: projects
+          .filter((p) => !isRemoteProjectKey(p.projectKey))
+          .map((p) => ({
+            id: p.projectId,
+            name: p.projectCustomName || p.projectDisplayName || p.projectId,
+          })),
+      };
+    } catch (err) {
+      console.warn("[personal-memory] Project directory unavailable:", err);
+      return unavailable;
     }
+  }
+
+  async sharedScopesToSkip(paseo?: PaseoApi): Promise<ReadonlySet<string>> {
+    if (compactsSharedMemories(this.config) || !this.keyStore.hasKey()) return new Set();
+    const registry = await this.resolveLocalProjectRegistry(paseo);
+    const ids = registry.unavailable
+      ? this.service
+          .getState()
+          .details.flatMap((d) => (d.scope.type === "project" ? [d.scope.id!] : []))
+      : [...registry.projectKeyById.keys()];
+    return new Set(["global", ...ids.map((id) => "project:" + id)]);
+  }
+
+  private async localPreview(paseo?: PaseoApi) {
+    const registry = await this.resolveLocalProjectRegistry(paseo);
+    const { payload, excludedSensitiveCount } = this.service.store.buildHostSyncOutboundPayload(
+      registry.projectKeyById,
+    );
+    const projects = this.service.getState().details.filter((d) => d.scope.type === "project");
+    const local: SyncPreview = {
+      globals: payload.details.filter((d) => d.scope.type === "global").length,
+      projects: payload.details.filter((d) => d.scope.type === "project").length,
+      active: payload.details.filter((d) => d.status === "active").length,
+      projectTotal: projects.length,
+      sensitive: excludedSensitiveCount,
+      unavailable: registry.unavailable,
+    };
+    return {
+      local,
+      directories: registry.directories.map((p) => ({
+        ...p,
+        count: projects.filter((d) => d.scope.id === p.id).length,
+      })),
+    };
+  }
+
+  // A challenge, never a snapshot: even a wrong address cannot receive memory bodies.
+  private async checkConnection(peerUrl: string, sharedKey: Buffer): Promise<SyncPreview> {
+    parseHostSyncPeerUrl(peerUrl);
+    const challenge = randomUUID();
+    const replicaId = this.service.store.getHostSyncReplicaId();
+    const envelope = encryptHostSyncEnvelope({
+      direction: "request",
+      senderReplicaId: replicaId,
+      sequence: 1,
+      sharedKey,
+      payload: { kind: "check-connection", challenge },
+    });
+    const response = await sendHostSyncExchange({ peerUrl, envelope, timeoutMs: 8000 });
+    const decrypted = decryptHostSyncEnvelope({
+      sharedKey,
+      expectedDirection: "response",
+      expectedSequence: 1,
+      rawEnvelope: response,
+    });
+    if (decrypted.senderReplicaId === replicaId) throw new Error("Cannot pair a host with itself.");
+    const result = ProbeSchema.extend({ preview: SyncPreviewSchema }).parse(decrypted.payload);
+    if (result.challenge !== challenge) throw new Error("Invalid pairing challenge.");
+    return result.preview;
+  }
+
+  async preview(peer: boolean, paseo?: PaseoApi) {
+    const local = await this.localPreview(paseo);
+    if (!peer) return { ...local, peer: undefined };
+    if (!this.config.enabled || !this.service.store.getSettings().enabled)
+      throw new Error("Sync is disabled.");
+    const key = this.keyStore.readKeyBuffer();
+    if (!key) throw new Error("Pair this device first.");
+    return { ...local, peer: await this.checkConnection(this.config.peerUrl, key) };
+  }
+
+  async preparePairing(peerUrl: string, pairingKey: string) {
+    const key = parseHostSyncPairingKey(pairingKey);
+    await this.checkConnection(peerUrl, key);
+    return { ticket: this.keyStore.stage(peerUrl, pairingKey) };
   }
 
   private async handleInboundExchange(
@@ -276,6 +400,17 @@ export class HostSyncService {
       expectedDirection: "request",
       rawEnvelope: envelope,
     });
+    const probe = ProbeSchema.safeParse(decrypted.payload);
+    if (probe.success) {
+      const { local } = await this.localPreview();
+      return encryptHostSyncEnvelope({
+        sharedKey,
+        direction: "response",
+        senderReplicaId: this.service.store.getHostSyncReplicaId(),
+        sequence: decrypted.sequence,
+        payload: { ...probe.data, preview: local },
+      });
+    }
     const incomingPayload = HostSyncPayloadV3Schema.parse(decrypted.payload);
     if (incomingPayload.replicaId !== decrypted.senderReplicaId) {
       throw new HostSyncHttpError(401, "Sender replicaId mismatch between envelope and payload.");
@@ -283,16 +418,23 @@ export class HostSyncService {
 
     const registry = await this.resolveLocalProjectRegistry();
 
-    const mergeResult = await this.service.enqueueWrite(async () =>
-      this.service.store.applyHostSyncIncomingPayload({
+    const mergeResult = await this.service.enqueueWrite(async () => {
+      if (
+        this.stopped ||
+        !this.config.enabled ||
+        !this.config.listenEnabled ||
+        !this.service.store.getSettings().enabled
+      )
+        throw new HostSyncHttpError(403, "Sync disabled during exchange.");
+      return this.service.store.applyHostSyncIncomingPayload({
         senderReplicaId: decrypted.senderReplicaId,
         sequence: decrypted.sequence,
         incoming: incomingPayload,
         projectIdsByKey: registry.projectIdsByKey,
         projectKeyById: registry.projectKeyById,
         checkInboundReplay: true,
-      }),
-    );
+      });
+    });
 
     if (mergeResult.changed) {
       this.service.notifyExternalStateChanged(mergeResult.state);
@@ -306,22 +448,25 @@ export class HostSyncService {
       skippedAmbiguousProjects: mergeResult.skippedAmbiguousProjects,
       excludedSensitiveCount: mergeResult.excludedSensitiveCount,
       peerReplicaId: decrypted.senderReplicaId,
+      skippedLocalProjectMemories: mergeResult.skippedLocalProjectMemories,
+      projectsUnavailable: registry.unavailable,
     };
     const ts = new Date().toISOString();
     this.lastSyncAt = ts;
     this.lastStats = stats;
+    this.peerStats = null;
     this.lastSummary = formatSyncSummary(stats);
     this.lastError = null;
-    void this.service.store
-      .recordScheduleRunAsync(HOST_SYNC_SCHEDULE_RECORD_KEY, ts)
-      .catch(() => undefined);
+    await this.service.enqueueWrite(() =>
+      this.service.store.recordScheduleRunAsync(HOST_SYNC_SCHEDULE_RECORD_KEY, ts),
+    );
 
     return encryptHostSyncEnvelope({
       sharedKey,
       direction: "response",
       senderReplicaId: mergeResult.localReplicaId,
       sequence: decrypted.sequence,
-      payload: mergeResult.outboundPayload,
+      payload: { ...mergeResult.outboundPayload, receipt: stats },
     });
   }
 
@@ -377,6 +522,7 @@ export class HostSyncService {
 
     try {
       const registry = await this.resolveLocalProjectRegistry(overridePaseo);
+      if (controller.signal.aborted) throw new Error("Sync canceled.");
       // 1. Allocate persistent monotonic outbound sequence & build outbound snapshot OUTSIDE network wait
       const { replicaId, sequence } = this.service.store.allocateHostSyncOutboundSeq();
       const outbound = this.service.store.buildHostSyncOutboundPayload(registry.projectKeyById);
@@ -409,16 +555,18 @@ export class HostSyncService {
 
       // 3. Re-read live project registry & commit merge atomically inside write queue
       const liveRegistry = await this.resolveLocalProjectRegistry(overridePaseo);
-      const mergeResult = await this.service.enqueueWrite(async () =>
-        this.service.store.applyHostSyncIncomingPayload({
+      const mergeResult = await this.service.enqueueWrite(async () => {
+        if (controller.signal.aborted) throw new Error("Sync canceled.");
+        if (!this.service.store.getSettings().enabled) throw new Error("Shared memory disabled.");
+        return this.service.store.applyHostSyncIncomingPayload({
           senderReplicaId: decrypted.senderReplicaId,
           sequence,
           incoming: incomingPayload,
           projectIdsByKey: liveRegistry.projectIdsByKey,
           projectKeyById: liveRegistry.projectKeyById,
           checkInboundReplay: false,
-        }),
-      );
+        });
+      });
 
       if (mergeResult.changed) {
         this.service.notifyExternalStateChanged(mergeResult.state);
@@ -433,26 +581,36 @@ export class HostSyncService {
         excludedSensitiveCount:
           Math.max(outbound.excludedSensitiveCount, mergeResult.excludedSensitiveCount),
         peerReplicaId: decrypted.senderReplicaId,
+        skippedLocalProjectMemories: outbound.skippedLocalProjectMemories,
+        projectsUnavailable: registry.unavailable || liveRegistry.unavailable,
       };
       const ts = new Date().toISOString();
-      const summary = formatSyncSummary(stats);
+      this.peerStats = incomingPayload.receipt ?? null;
+      const summary =
+        "Local: " +
+        formatSyncSummary(stats) +
+        (this.peerStats ? " Peer: " + formatSyncSummary(this.peerStats) : " No peer receipt.");
       this.lastSyncAt = ts;
       this.lastStats = stats;
       this.lastSummary = summary;
       this.lastError = null;
-      await this.service.store.recordScheduleRunAsync(HOST_SYNC_SCHEDULE_RECORD_KEY, ts);
-      return { ok: true, summary, status: this.getStatus() };
+      await this.service.enqueueWrite(() =>
+        this.service.store.recordScheduleRunAsync(HOST_SYNC_SCHEDULE_RECORD_KEY, ts),
+      );
+      this.armTimer();
+      return { ok: true, summary, status: { ...this.getStatus(), running: false } };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (trigger === "timer" && isNetworkUnavailableError(err)) {
         // Peer offline during scheduled run: record softly without noisy error alerts
         const offlineNote = "Peer offline or unreachable; skipped scheduled sync.";
         this.lastSummary = offlineNote;
+        this.lastStats = this.peerStats = null;
         this.lastError = null;
-        return { ok: true, summary: offlineNote, status: this.getStatus() };
+        return { ok: true, summary: offlineNote, status: { ...this.getStatus(), running: false } };
       }
       this.lastError = msg;
-      return { ok: false, summary: msg, status: this.getStatus() };
+      return { ok: false, summary: msg, status: { ...this.getStatus(), running: false } };
     } finally {
       this.syncInFlight = false;
       if (this.activeAbort === controller) {

@@ -42,14 +42,16 @@ export default function contribute(server: PluginServerContext) {
   let activeSettings: PersonalMemoryPluginSettings = PersonalMemorySettingsSchema.parse({
     schedules: [],
   });
-  const scheduler = new MemoryScheduleRunner({
-    service,
-    getPaseo: () => latestPaseo,
-  });
   const hostSync = new HostSyncService({
     service,
     homeDir: memoryHomeDir,
     getPaseo: () => latestPaseo,
+  });
+
+  const scheduler = new MemoryScheduleRunner({
+    service,
+    getPaseo: () => latestPaseo,
+    skipScopes: (paseo) => hostSync.sharedScopesToSkip(paseo),
   });
 
   const settingsHandle = server.registerSettings(personalMemorySettings);
