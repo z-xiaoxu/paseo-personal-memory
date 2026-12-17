@@ -1,7 +1,7 @@
 {
   "name": "paseo-personal-memory",
   "version": "0.2.0",
-  "description": "Local-only shared hierarchical memory plugin for Paseo multi-agent collaboration with optional AES-256-GCM encryption.",
+  "description": "Local-first shared hierarchical memory plugin for Paseo multi-agent collaboration with optional AES-256-GCM encryption and peer-to-peer cross-host sync.",
   "type": "module",
   "license": "MIT",
   "author": "z-xiaoxu (https://github.com/z-xiaoxu)",

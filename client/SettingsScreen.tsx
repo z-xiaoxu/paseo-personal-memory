@@ -21,15 +21,20 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
+  generateHostSyncKeyRpc,
+  getHostSyncStatusRpc,
   getScheduleStatusesRpc,
   getStateRpc,
   memoryChangesSubscription,
+  runHostSyncNowRpc,
   runScheduleNowRpc,
+  setHostSyncKeyRpc,
   updateStoreSettingsRpc,
   type MemoryScheduleStatusItem,
 } from "../shared/contracts";
 import {
   personalMemorySettings,
+  type HostSyncSettings,
   type MemoryScheduleKind,
   type MemoryScheduleTask,
   type PersonalMemoryPluginSettings,
@@ -81,8 +86,17 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const updateStoreSettings = useRpc(updateStoreSettingsRpc);
   const getScheduleStatuses = useRpc(getScheduleStatusesRpc);
   const runScheduleNow = useRpc(runScheduleNowRpc);
+  const getHostSyncStatus = useRpc(getHostSyncStatusRpc);
+  const generateHostSyncKey = useRpc(generateHostSyncKeyRpc);
+  const setHostSyncKey = useRpc(setHostSyncKeyRpc);
+  const runHostSyncNow = useRpc(runHostSyncNowRpc);
 
   const [nameDrafts, setNameDrafts] = useState<NameDraftMap>({});
+  const [peerUrlDraft, setPeerUrlDraft] = useState<string | null>(null);
+  const [listenHostDraft, setListenHostDraft] = useState<string | null>(null);
+  const [listenPortDraft, setListenPortDraft] = useState<string | null>(null);
+  const [importKeyDraft, setImportKeyDraft] = useState("");
+  const [revealedPairingKey, setRevealedPairingKey] = useState<string | null>(null);
   const nameDraftsRef = useRef<NameDraftMap>({});
   const saveChainRef = useRef(Promise.resolve());
   const revisionListenersRef = useRef<RevisionListener[]>([]);
@@ -219,6 +233,52 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     },
   });
 
+  const hostSyncStatusQuery = useQuery({
+    queryKey: ["personal-memory", "host-sync-status"],
+    queryFn: () => getHostSyncStatus({}),
+    refetchInterval: (query) => (query.state.data?.running ? 2000 : false),
+  });
+
+  const generateHostSyncKeyMutation = useMutation({
+    mutationFn: () => generateHostSyncKey({}),
+    onSuccess: (res) => {
+      setRevealedPairingKey(res.pairingKey);
+      void queryClient.invalidateQueries({ queryKey: ["personal-memory", "host-sync-status"] });
+      toast.show(t("settings.hostSyncToastKeyGenerated"), { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const importHostSyncKeyMutation = useMutation({
+    mutationFn: (pairingKey: string) => setHostSyncKey({ pairingKey }),
+    onSuccess: () => {
+      setImportKeyDraft("");
+      setRevealedPairingKey(null);
+      void queryClient.invalidateQueries({ queryKey: ["personal-memory", "host-sync-status"] });
+      toast.show(t("settings.hostSyncToastKeyImported"), { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const runHostSyncMutation = useMutation({
+    mutationFn: () => runHostSyncNow({}),
+    onSuccess: (res) => {
+      invalidateStoreState();
+      if (res.ok) {
+        toast.show(res.summary, { variant: "success" });
+      } else {
+        toast.error(res.summary);
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
   const runScheduleMutation = useMutation({
     mutationFn: (scheduleId: string) => runScheduleNow({ scheduleId }),
     onSuccess: (res) => {
@@ -329,6 +389,9 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         void queryClient.invalidateQueries({
           queryKey: ["personal-memory", "schedule-statuses"],
         });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-memory", "host-sync-status"],
+        });
         if (options?.successMessage) {
           toast.show(options.successMessage, { variant: "success" });
         }
@@ -344,6 +407,44 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   ) => {
     enqueuePluginMutation((cur) => ({ ...cur, ...patch }), { successMessage });
   };
+
+  const updateHostSyncPatch = (
+    patch: Partial<HostSyncSettings>,
+    successMessage?: string,
+    onCommitted?: () => void,
+  ) => {
+    enqueuePluginMutation(
+      (cur) => ({
+        ...cur,
+        hostSync: { ...cur.hostSync, ...patch },
+      }),
+      { successMessage: successMessage ?? t("settings.hostSyncToastUpdated"), onCommitted },
+    );
+  };
+
+  const hostSyncValues = pluginValues.hostSync;
+  const hostSyncStatus = hostSyncStatusQuery.data;
+  const hostSyncRunning = Boolean(hostSyncStatus?.running) || runHostSyncMutation.isPending;
+  const hostSyncIntervalStr = String(hostSyncValues.intervalHours);
+  const baseHostSyncIntervalOptions = [
+    { label: t("settings.interval1h"), value: "1" },
+    { label: t("settings.hostSyncInterval2h"), value: "2" },
+    { label: t("settings.hostSyncInterval4h"), value: "4" },
+    { label: t("settings.interval6h"), value: "6" },
+    { label: t("settings.interval12h"), value: "12" },
+    { label: t("settings.interval24h"), value: "24" },
+  ];
+  const hostSyncIntervalOptions = baseHostSyncIntervalOptions.some(
+    (o) => o.value === hostSyncIntervalStr,
+  )
+    ? baseHostSyncIntervalOptions
+    : [
+        ...baseHostSyncIntervalOptions,
+        {
+          label: t("settings.intervalCustom", { hours: hostSyncIntervalStr }),
+          value: hostSyncIntervalStr,
+        },
+      ];
 
   const updateScheduleAt = (
     scheduleId: string,
@@ -783,6 +884,319 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             })
           )}
         </View>
+      </SettingsSection>
+
+      <SettingsSection
+        title={t("settings.sectionHostSync")}
+        trailing={
+          <ActionButton
+            label={hostSyncRunning ? t("settings.hostSyncSyncing") : t("settings.hostSyncSyncNow")}
+            icon="RefreshCw"
+            tone="primary"
+            disabled={
+              hostSyncRunning ||
+              savingAny ||
+              !hostSyncValues.enabled ||
+              !hostSyncValues.peerUrl.trim() ||
+              !hostSyncStatus?.keyConfigured
+            }
+            theme={theme}
+            onPress={() => runHostSyncMutation.mutate()}
+          />
+        }
+      >
+        <SettingsCard>
+          <View
+            style={{
+              paddingHorizontal: 16,
+              paddingTop: 14,
+              paddingBottom: 6,
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
+            <Badge
+              label={
+                hostSyncValues.enabled
+                  ? t("settings.hostSyncBadgeOn")
+                  : t("settings.hostSyncBadgeOff")
+              }
+              tone={hostSyncValues.enabled ? "success" : "muted"}
+              theme={theme}
+            />
+            <Badge
+              label={
+                hostSyncStatus?.keyConfigured
+                  ? t("settings.hostSyncBadgeKeyReady")
+                  : t("settings.hostSyncBadgeKeyMissing")
+              }
+              tone={hostSyncStatus?.keyConfigured ? "accent" : "warning"}
+              theme={theme}
+            />
+            {hostSyncStatus?.listening ? (
+              <Badge
+                label={t("settings.hostSyncBadgeListening")}
+                tone="success"
+                theme={theme}
+              />
+            ) : null}
+          </View>
+
+          <SettingsSwitch
+            label={t("settings.hostSyncEnableLabel")}
+            hint={t("settings.hostSyncEnableHint")}
+            value={hostSyncValues.enabled}
+            disabled={savingAny}
+            onValueChange={(enabled) => updateHostSyncPatch({ enabled })}
+          />
+
+          <SettingsSwitch
+            label={t("settings.hostSyncAutoLabel")}
+            hint={t("settings.hostSyncAutoHint")}
+            value={hostSyncValues.autoSyncEnabled}
+            disabled={savingAny || !hostSyncValues.enabled}
+            onValueChange={(autoSyncEnabled) => updateHostSyncPatch({ autoSyncEnabled })}
+          />
+
+          <SettingsSelect
+            label={t("settings.hostSyncIntervalLabel")}
+            hint={t("settings.hostSyncIntervalHint")}
+            value={hostSyncIntervalStr}
+            options={hostSyncIntervalOptions}
+            disabled={savingAny || !hostSyncValues.enabled}
+            onValueChange={(val) =>
+              updateHostSyncPatch({ intervalHours: Number(val) })
+            }
+          />
+
+          <SettingsRow
+            label={t("settings.hostSyncPeerUrlLabel")}
+            hint={t("settings.hostSyncPeerUrlHint")}
+          >
+            <View style={{ flexDirection: "row", gap: 8, alignItems: "center", flex: 1 }}>
+              <View style={{ flex: 1 }}>
+                <TextInput
+                  value={peerUrlDraft ?? hostSyncValues.peerUrl}
+                  onChangeText={setPeerUrlDraft}
+                  placeholder={t("settings.hostSyncPeerUrlPlaceholder")}
+                  editable={!savingAny && hostSyncValues.enabled}
+                />
+              </View>
+              <ActionButton
+                label={t("common.save")}
+                icon="Check"
+                tone="primary"
+                disabled={
+                  savingAny ||
+                  !hostSyncValues.enabled ||
+                  peerUrlDraft === null ||
+                  peerUrlDraft.trim() === hostSyncValues.peerUrl
+                }
+                theme={theme}
+                onPress={() =>
+                  updateHostSyncPatch(
+                    { peerUrl: (peerUrlDraft ?? "").trim() },
+                    undefined,
+                    () => setPeerUrlDraft(null),
+                  )
+                }
+              />
+            </View>
+          </SettingsRow>
+
+          <SettingsSwitch
+            label={t("settings.hostSyncListenLabel")}
+            hint={t("settings.hostSyncListenHint")}
+            value={hostSyncValues.listenEnabled}
+            disabled={savingAny || !hostSyncValues.enabled}
+            onValueChange={(listenEnabled) => updateHostSyncPatch({ listenEnabled })}
+          />
+
+          {hostSyncValues.listenEnabled ? (
+            <>
+              <SettingsRow
+                label={t("settings.hostSyncListenHostLabel")}
+                hint={t("settings.hostSyncListenHostHint")}
+              >
+                <View style={{ flexDirection: "row", gap: 8, alignItems: "center", flex: 1 }}>
+                  <View style={{ flex: 1 }}>
+                    <TextInput
+                      value={listenHostDraft ?? hostSyncValues.listenHost}
+                      onChangeText={setListenHostDraft}
+                      placeholder="127.0.0.1"
+                      editable={!savingAny && hostSyncValues.enabled}
+                    />
+                  </View>
+                  <ActionButton
+                    label={t("common.save")}
+                    icon="Check"
+                    disabled={
+                      savingAny ||
+                      !hostSyncValues.enabled ||
+                      listenHostDraft === null ||
+                      listenHostDraft.trim() === hostSyncValues.listenHost
+                    }
+                    theme={theme}
+                    onPress={() => {
+                      const nextHost = (listenHostDraft ?? "").trim();
+                      if (!nextHost) return;
+                      updateHostSyncPatch({ listenHost: nextHost }, undefined, () =>
+                        setListenHostDraft(null),
+                      );
+                    }}
+                  />
+                </View>
+              </SettingsRow>
+
+              <SettingsRow
+                label={t("settings.hostSyncListenPortLabel")}
+                hint={t("settings.hostSyncListenPortHint")}
+              >
+                <View style={{ flexDirection: "row", gap: 8, alignItems: "center", flex: 1 }}>
+                  <View style={{ flex: 1 }}>
+                    <TextInput
+                      value={listenPortDraft ?? String(hostSyncValues.listenPort)}
+                      onChangeText={setListenPortDraft}
+                      placeholder="38421"
+                      editable={!savingAny && hostSyncValues.enabled}
+                    />
+                  </View>
+                  <ActionButton
+                    label={t("common.save")}
+                    icon="Check"
+                    disabled={
+                      savingAny ||
+                      !hostSyncValues.enabled ||
+                      listenPortDraft === null ||
+                      listenPortDraft.trim() === String(hostSyncValues.listenPort)
+                    }
+                    theme={theme}
+                    onPress={() => {
+                      const parsedPort = Number((listenPortDraft ?? "").trim());
+                      if (
+                        !Number.isInteger(parsedPort) ||
+                        parsedPort < 1024 ||
+                        parsedPort > 65535
+                      ) {
+                        toast.error(t("settings.hostSyncToastInvalidPort"));
+                        return;
+                      }
+                      updateHostSyncPatch({ listenPort: parsedPort }, undefined, () =>
+                        setListenPortDraft(null),
+                      );
+                    }}
+                  />
+                </View>
+              </SettingsRow>
+            </>
+          ) : null}
+
+          <SettingsRow
+            label={t("settings.hostSyncKeyLabel")}
+            hint={t("settings.hostSyncKeyHint")}
+          >
+            <View style={{ gap: 8, flex: 1 }}>
+              <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <ActionButton
+                  label={t("settings.hostSyncGenerateKey")}
+                  icon="KeyRound"
+                  tone="primary"
+                  disabled={savingAny || generateHostSyncKeyMutation.isPending}
+                  theme={theme}
+                  onPress={() => generateHostSyncKeyMutation.mutate()}
+                />
+              </View>
+              {revealedPairingKey ? (
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.surface2,
+                    gap: 6,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                    {t("settings.hostSyncGeneratedNotice")}
+                  </Text>
+                  <Text
+                    selectable
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: 12,
+                      fontFamily: "monospace",
+                    }}
+                  >
+                    {revealedPairingKey}
+                  </Text>
+                </View>
+              ) : null}
+              <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+                <View style={{ flex: 1 }}>
+                  <TextInput
+                    value={importKeyDraft}
+                    onChangeText={setImportKeyDraft}
+                    placeholder={t("settings.hostSyncKeyPlaceholder")}
+                    editable={!savingAny && !importHostSyncKeyMutation.isPending}
+                  />
+                </View>
+                <ActionButton
+                  label={t("settings.hostSyncImportKey")}
+                  icon="Download"
+                  disabled={
+                    savingAny ||
+                    importHostSyncKeyMutation.isPending ||
+                    importKeyDraft.trim().length === 0
+                  }
+                  theme={theme}
+                  onPress={() => importHostSyncKeyMutation.mutate(importKeyDraft.trim())}
+                />
+              </View>
+            </View>
+          </SettingsRow>
+
+          {hostSyncStatus ? (
+            <View style={{ paddingHorizontal: 16, paddingBottom: 14, gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                {t("settings.hostSyncReplicaMeta", { replicaId: hostSyncStatus.replicaId })}
+              </Text>
+              {hostSyncStatus.listenAddress ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  {t("settings.hostSyncListenMeta", { address: hostSyncStatus.listenAddress })}
+                </Text>
+              ) : null}
+              {hostSyncStatus.nextScheduledAt ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  {t("settings.hostSyncNextRun", {
+                    time: new Date(hostSyncStatus.nextScheduledAt).toLocaleString(),
+                  })}
+                </Text>
+              ) : null}
+              {hostSyncStatus.lastSyncAt ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  {t("settings.lastRunAt", {
+                    time: new Date(hostSyncStatus.lastSyncAt).toLocaleString(),
+                  })}
+                </Text>
+              ) : null}
+              {hostSyncStatus.lastSummary ? (
+                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                  {t("settings.lastSummary", { summary: hostSyncStatus.lastSummary })}
+                </Text>
+              ) : null}
+              {hostSyncStatus.listenError ? (
+                <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                  {t("settings.lastError", { error: hostSyncStatus.listenError })}
+                </Text>
+              ) : null}
+              {hostSyncStatus.lastError ? (
+                <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                  {t("settings.lastError", { error: hostSyncStatus.lastError })}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </SettingsCard>
       </SettingsSection>
 
       <SettingsSection title={t("settings.sectionStorage")}>

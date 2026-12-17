@@ -1306,6 +1306,11 @@ export class MemoryService {
     };
   }
 
+  notifyExternalStateChanged(state: MemoryState): void {
+    this.refreshTrackedIndexes(state);
+    this.onChanged(state);
+  }
+
   private refreshTrackedIndexes(state: MemoryState): void {
     for (const ctx of this.trackedContexts.values()) {
       try {

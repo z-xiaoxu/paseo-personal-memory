@@ -1,6 +1,6 @@
 # Personal Memory
 
-Local-only shared hierarchical memory plugin for Paseo multi-agent collaboration.
+Local-first shared hierarchical memory plugin for Paseo multi-agent collaboration, with optional encrypted peer-to-peer cross-host sync.
 
 ## How it works
 
@@ -17,9 +17,9 @@ Subagents and background helpers skip automatic turn extraction and share discov
 
 ## Setup
 
-No external database, standalone server, or separate local model daemon is required. The plugin runs inside the local Paseo daemon on macOS, Linux, and Windows and requires Paseo 0.17.6 or later.
+No external database, third-party cloud backend, or separate local model daemon is required. The plugin runs inside the local Paseo daemon on macOS, Linux, and Windows and requires Paseo 0.17.6 or later.
 
-Optional settings in Settings > Plugins > Personal Memory control multiple scheduled maintenance jobs (interval, task type, target Paseo agent provider, and specific model), active LRU capacity limits, physical garbage-collection grace days, AES-256-GCM at-rest encryption, automatic workspace promotion on archive, and timeline notices.
+Optional settings in Settings > Plugins > Personal Memory control multiple scheduled maintenance jobs (interval, task type, target Paseo agent provider, and specific model), optional cross-host periodic peer-to-peer sync (off by default, configurable interval defaulting to every 4 hours, manual Sync Now, loopback/LAN/Tailscale HTTP exchange endpoint, and local 32-byte AES-256-GCM pairing key in `~/.personal-memory/sync.key`), active LRU capacity limits, physical garbage-collection grace days, AES-256-GCM at-rest encryption, automatic workspace promotion on archive, and timeline notices.
 
 ## Capabilities and limits
 
@@ -27,4 +27,5 @@ Optional settings in Settings > Plugins > Personal Memory control multiple sched
 - Registers `workspace.create.after`, `workspace.archive.after`, `agent.create.after`, `agent.open.before`, `agent.turn.before`, `agent.turn.after`, `agent.close.after`, and `agent.archive.after` hooks.
 - Attaches native agent tools for searching, reading, saving, and (on primary agents) rating or forgetting visible memories, tracking query and read activity in writable `on` sessions to keep frequently referenced memories alive.
 - Provides a sidebar Memory screen, a workspace Shared Memory panel, a composer memory-mode control, `/memory` slash commands, and a plugin settings screen across desktop, web, and mobile clients.
-- Stores all memory files strictly on local disk and never connects to third-party memory backends. Note that scoped memory instructions, tool results (`memory_search` and `memory_read`), and prompts for optional scheduled compaction jobs are sent to whichever AI agent providers you configure and run in Paseo.
+- Stores all memory files locally by default and never connects to third-party memory cloud backends. When you explicitly enable optional Cross-Host Periodic Sync, the plugin exchanges AES-256-GCM encrypted snapshots (`Global` and Git `remote:` project memories only; `Workspace` notes and sensitive memories are excluded) directly with the peer URL you configure over LAN/Tailscale or an SSH tunnel, using an independent 32-byte pairing key stored in `~/.personal-memory/sync.key` (`0600`) and a listener that defaults to `127.0.0.1` (wildcard `0.0.0.0` is blocked).
+- Note that scoped memory instructions, tool results (`memory_search` and `memory_read`), imported shared memories, and prompts for optional scheduled compaction jobs are sent to whichever AI agent providers you configure and run in Paseo.

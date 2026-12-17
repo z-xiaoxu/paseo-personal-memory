@@ -26,6 +26,7 @@ import { MemoryService } from "../server/service/memory-service";
 import { MemoryScheduleRunner } from "../server/service/scheduler";
 import { createMemoryAgentTools } from "../server/tools";
 import {
+  DEFAULT_HOST_SYNC_SETTINGS,
   DEFAULT_MEMORY_SCHEDULES,
   MEMORY_EXTRACTOR_AGENT_LABEL,
   personalMemorySettings,
@@ -1577,6 +1578,7 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
       promoteWorkspaceOnArchive: false,
       showTimelineNotices: true,
       schedules: DEFAULT_MEMORY_SCHEDULES,
+      hostSync: DEFAULT_HOST_SYNC_SETTINGS,
     });
     expect(
       personalMemorySettings.migrate?.(
@@ -1590,6 +1592,7 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
       promoteWorkspaceOnArchive: true,
       showTimelineNotices: true,
       schedules: DEFAULT_MEMORY_SCHEDULES,
+      hostSync: DEFAULT_HOST_SYNC_SETTINGS,
     });
     expect(
       personalMemorySettings.migrate?.(
@@ -1602,6 +1605,7 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
       promoteWorkspaceOnArchive: true,
       showTimelineNotices: true,
       schedules: DEFAULT_MEMORY_SCHEDULES,
+      hostSync: DEFAULT_HOST_SYNC_SETTINGS,
     });
 
     // 2. `resolvePaseoProviderSlashModel` resolves provider default model into strict `"provider/model"` format
@@ -2455,7 +2459,12 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
       } as never,
       service,
       projectResolver: resolver,
-      getSettings: () => ({ promoteWorkspaceOnArchive: true, showTimelineNotices: false, schedules: [] }),
+      getSettings: () =>
+        PersonalMemorySettingsSchema.parse({
+          promoteWorkspaceOnArchive: true,
+          showTimelineNotices: false,
+          schedules: [],
+        }),
     });
     await hookMap.get("workspace.archive.after")!(
       { workspace: { id: "ws-q", projectId: "prj_q" } },

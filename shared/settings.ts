@@ -71,12 +71,34 @@ export const MemoryScheduleListSchema = z
     }
   });
 
+export const HostSyncSettingsSchema = z.object({
+  enabled: z.boolean().default(false),
+  listenEnabled: z.boolean().default(false),
+  listenHost: z.string().trim().min(1).max(128).default("127.0.0.1"),
+  listenPort: z.number().int().min(1024).max(65535).default(38421),
+  peerUrl: z.string().trim().max(512).default(""),
+  autoSyncEnabled: z.boolean().default(false),
+  intervalHours: z.number().int().min(1).max(720).default(4),
+});
+export type HostSyncSettings = z.infer<typeof HostSyncSettingsSchema>;
+
+export const DEFAULT_HOST_SYNC_SETTINGS: HostSyncSettings = {
+  enabled: false,
+  listenEnabled: false,
+  listenHost: "127.0.0.1",
+  listenPort: 38421,
+  peerUrl: "",
+  autoSyncEnabled: false,
+  intervalHours: 4,
+};
+
 export const PersonalMemorySettingsSchema = z.object({
   promoteWorkspaceOnArchive: z.boolean().default(true),
   showTimelineNotices: z.boolean().default(true),
   schedules: MemoryScheduleListSchema.default(() =>
     DEFAULT_MEMORY_SCHEDULES.map((item) => ({ ...item })),
   ),
+  hostSync: HostSyncSettingsSchema.default(() => ({ ...DEFAULT_HOST_SYNC_SETTINGS })),
 });
 
 export type PersonalMemoryPluginSettings = z.infer<typeof PersonalMemorySettingsSchema>;
@@ -84,7 +106,7 @@ export type PersonalMemoryPluginSettings = z.infer<typeof PersonalMemorySettings
 export const personalMemorySettings = defineSettings({
   id: "personal-memory",
   scope: "host",
-  version: 6,
+  version: 7,
   schema: PersonalMemorySettingsSchema,
   migrate(values) {
     if (!values || typeof values !== "object") return {};
@@ -95,12 +117,18 @@ export const personalMemorySettings = defineSettings({
       ? deduplicateSchedulesById(rawArray.data)
       : DEFAULT_MEMORY_SCHEDULES.map((item) => ({ ...item }));
 
+    const parsedHostSync = HostSyncSettingsSchema.safeParse(old.hostSync);
+    const hostSync = parsedHostSync.success
+      ? parsedHostSync.data
+      : { ...DEFAULT_HOST_SYNC_SETTINGS };
+
     return {
       promoteWorkspaceOnArchive:
         typeof old.promoteWorkspaceOnArchive === "boolean" ? old.promoteWorkspaceOnArchive : true,
       showTimelineNotices:
         typeof old.showTimelineNotices === "boolean" ? old.showTimelineNotices : true,
       schedules,
+      hostSync,
     };
   },
 });

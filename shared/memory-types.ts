@@ -79,6 +79,29 @@ export const MemorySyncOriginSchema = z.object({
 });
 export type MemorySyncOrigin = z.infer<typeof MemorySyncOriginSchema>;
 
+export const MemorySyncVersionSchema = z.object({
+  counter: z.number().int().nonnegative(),
+  replicaId: NonEmptyTrimmedString,
+});
+export type MemorySyncVersion = z.infer<typeof MemorySyncVersionSchema>;
+
+export const HostSyncTombstoneSchema = z.object({
+  syncOrigin: MemorySyncOriginSchema,
+  deletedAt: z.string(),
+  deletedBy: NonEmptyTrimmedString,
+});
+export type HostSyncTombstone = z.infer<typeof HostSyncTombstoneSchema>;
+
+export const CatalogHostSyncStateSchema = z.object({
+  replicaId: NonEmptyTrimmedString,
+  clock: z.number().int().nonnegative().default(0),
+  outboundSeq: z.number().int().nonnegative().default(0),
+  peerMaxInboundSeq: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  deletionTombstones: z.record(z.string(), HostSyncTombstoneSchema).default({}),
+  localSuppressedVersions: z.record(z.string(), MemorySyncVersionSchema).default({}),
+});
+export type CatalogHostSyncState = z.infer<typeof CatalogHostSyncStateSchema>;
+
 export const MemorySettingsSchema = z.object({
   enabled: z.boolean(),
   autoExtract: z.boolean(),
@@ -132,6 +155,8 @@ export const MemoryDetailSchema = z.object({
   sensitive: z.boolean(),
   encrypted: z.boolean(),
   syncOrigin: MemorySyncOriginSchema.optional(),
+  syncVersion: MemorySyncVersionSchema.optional(),
+  syncProjectKey: z.string().trim().min(1).optional(),
 });
 export type MemoryDetail = z.infer<typeof MemoryDetailSchema>;
 

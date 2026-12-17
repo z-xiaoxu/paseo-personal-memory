@@ -7,6 +7,8 @@ import {
   deleteMemoriesRpc,
   editMemoryRpc,
   feedbackMemoryRpc,
+  generateHostSyncKeyRpc,
+  getHostSyncStatusRpc,
   getScheduleStatusesRpc,
   getStateRpc,
   getWorkspaceMemoriesRpc,
@@ -14,10 +16,12 @@ import {
   MEMORY_TIMELINE_KIND,
   MEMORY_TIMELINE_VERSION,
   promoteMemoryRpc,
+  runHostSyncNowRpc,
   runScheduleNowRpc,
   runSlashCommandRpc,
   searchMemoriesRpc,
   setComposerModeRpc,
+  setHostSyncKeyRpc,
   updateStoreSettingsRpc,
   updateSummaryRpc,
   type MemoryTimelineNotice,
@@ -36,6 +40,7 @@ import { retrieveRelevantMemoryMatches } from "./core/retrieval";
 import type { WorkspaceProjectResolver } from "./project-resolver";
 import type { MemoryService } from "./service/memory-service";
 import type { MemoryScheduleRunner } from "./service/scheduler";
+import type { HostSyncService } from "./service/sync-service";
 import { parseAgentMemoryMode, resolveConsistentLiveAgentSnapshot } from "./tools";
 
 export interface ChangeBroadcaster {
@@ -101,6 +106,7 @@ export function registerMemoryRpcs(options: {
   projectResolver: WorkspaceProjectResolver;
   broadcaster: ChangeBroadcaster;
   scheduler?: MemoryScheduleRunner;
+  hostSync?: HostSyncService;
   onPaseoObserved?: (paseo: PaseoApi) => void;
   getSettings: () => PersonalMemoryPluginSettings;
 }): void {
@@ -110,6 +116,7 @@ export function registerMemoryRpcs(options: {
     projectResolver,
     broadcaster,
     scheduler,
+    hostSync,
     onPaseoObserved,
   } = options;
 
@@ -393,6 +400,51 @@ export function registerMemoryRpcs(options: {
       };
     }
     return scheduler.executeSchedule(scheduleId, paseo);
+  });
+
+  server.handle(getHostSyncStatusRpc, async (_input, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    if (!hostSync) {
+      return {
+        enabled: false,
+        replicaId: service.store.getHostSyncReplicaId(),
+        keyConfigured: false,
+        listening: false,
+        listenAddress: null,
+        listenError: null,
+        running: false,
+        lastSyncAt: null,
+        lastSummary: null,
+        lastError: null,
+        lastStats: null,
+        nextScheduledAt: null,
+      };
+    }
+    return hostSync.getStatus();
+  });
+
+  server.handle(generateHostSyncKeyRpc, async (_input, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    if (!hostSync) {
+      throw new Error("Host sync service is not initialized.");
+    }
+    return hostSync.generatePairingKey();
+  });
+
+  server.handle(setHostSyncKeyRpc, async ({ pairingKey }, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    if (!hostSync) {
+      throw new Error("Host sync service is not initialized.");
+    }
+    return hostSync.setPairingKey(pairingKey);
+  });
+
+  server.handle(runHostSyncNowRpc, async (_input, { paseo }) => {
+    onPaseoObserved?.(paseo);
+    if (!hostSync) {
+      throw new Error("Host sync service is not initialized.");
+    }
+    return hostSync.syncWithPeerNow(paseo, "manual");
   });
 
   server.handle(searchMemoriesRpc, async ({ query, scopeType, category, includeInactive }) => {

@@ -193,6 +193,69 @@ export const searchMemoriesRpc = defineRpc({
   }),
 });
 
+export const HostSyncRunStatsSchema = z.object({
+  importedCount: z.number().int().nonnegative(),
+  updatedCount: z.number().int().nonnegative(),
+  deletedCount: z.number().int().nonnegative(),
+  skippedUnmatchedProjects: z.number().int().nonnegative(),
+  skippedAmbiguousProjects: z.number().int().nonnegative(),
+  excludedSensitiveCount: z.number().int().nonnegative(),
+  peerReplicaId: z.string().nullable(),
+});
+export type HostSyncRunStats = z.infer<typeof HostSyncRunStatsSchema>;
+
+export const HostSyncStatusSchema = z.object({
+  enabled: z.boolean(),
+  replicaId: z.string(),
+  keyConfigured: z.boolean(),
+  listening: z.boolean(),
+  listenAddress: z.string().nullable(),
+  listenError: z.string().nullable(),
+  running: z.boolean(),
+  lastSyncAt: z.string().nullable(),
+  lastSummary: z.string().nullable(),
+  lastError: z.string().nullable(),
+  lastStats: HostSyncRunStatsSchema.nullable(),
+  nextScheduledAt: z.string().nullable(),
+});
+export type HostSyncStatus = z.infer<typeof HostSyncStatusSchema>;
+
+export const getHostSyncStatusRpc = defineRpc({
+  name: "memory.get_host_sync_status",
+  input: z.object({}),
+  output: HostSyncStatusSchema,
+});
+
+export const generateHostSyncKeyRpc = defineRpc({
+  name: "memory.generate_host_sync_key",
+  input: z.object({}),
+  output: z.object({
+    pairingKey: z.string(),
+    status: HostSyncStatusSchema,
+  }),
+});
+
+export const setHostSyncKeyRpc = defineRpc({
+  name: "memory.set_host_sync_key",
+  input: z.object({
+    pairingKey: z.string().trim().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    status: HostSyncStatusSchema,
+  }),
+});
+
+export const runHostSyncNowRpc = defineRpc({
+  name: "memory.run_host_sync_now",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    summary: z.string(),
+    status: HostSyncStatusSchema,
+  }),
+});
+
 export const memoryChangesSubscription = defineSubscription({
   name: "memory.changes",
   input: z.object({}),
