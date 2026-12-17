@@ -23,9 +23,8 @@ Subagent 与后台 Helper 不执行轮后自动提取，需通过 `memory_save` 
 
 ## 能力与限制
 
-- 仅读写本机 `~/.personal-memory`（或 `PMEM_HOME`）内的私有文件，使用 `0700` 目录权限与 `0600` 文件权限，内置事务日志崩溃恢复，且 `read-only` 与 `off` 会话严格保持零写盘。
-- 注册 `workspace.create.after`、`workspace.archive.after`、`agent.create.after`、`agent.open.before`、`agent.turn.before`、`agent.turn.after`、`agent.close.after` 与 `agent.archive.after` 生命周期钩子。
-- 为 Agent 提供搜索、读取、写入工具，并仅对主 Agent 开放反馈与遗忘工具；在可写 `on` 模式下记录检索与读取频次以驱动多维 LRU 保活。
-- 提供跨端原生的侧边栏 Memory 管理页、工作区 Shared Memory 面板、输入框记忆模式选择器、`/memory` 斜杠命令与插件设置页。
-- 默认所有记忆文件仅保存在本机磁盘，不连接任何第三方记忆云服务。仅当你显式开启可选的「设备同步」后，插件才会通过你配置的内网/Tailscale 地址或 SSH 转发隧道，使用独立保存在 `~/.personal-memory/sync.key`（`0600` 权限）的 32 字节配对密钥以 AES-256-GCM 加密交换快照（仅同步 Global 与通过 Git 远程地址或手动关联的项目记忆，自动排除 Workspace 与敏感记忆；接收端默认仅监听 `127.0.0.1`，禁止监听 `0.0.0.0`）。
-- 注意：注入会话的系统提示、记忆工具返回值（`memory_search` / `memory_read`）、同步导入的共享记忆以及可选定时合并任务的提示词，会发送给你在 Paseo 中配置并使用的 AI Agent Provider。
+- **本地存储**：只读写 `~/.personal-memory`（或 `PMEM_HOME`），目录权限 `0700`、文件权限 `0600`。内置事务日志防崩溃，`read-only` 和 `off` 模式下不写盘。
+- **设备同步（默认关闭）**：不经过任何第三方云服务。开启后只直连你自己填写的对端地址（内网、Tailscale 或 SSH 隧道），传输使用 `~/.personal-memory/sync.key`（`0600` 权限）做 AES-256-GCM 加密。
+- **同步边界**：只同步全局记忆和已关联项目（按 Git 远程地址或手动目录别名匹配），工作区临时笔记和敏感记忆永远只留本机。接收端默认只监听 `127.0.0.1`，禁止监听 `0.0.0.0`。
+- **发往模型的内容**：会话记忆提示、工具返回结果（`memory_search` / `memory_read`）、同步导入的共享记忆，以及可选定时合并任务的提示词，会发送给你在 Paseo 中当前启用的 AI 模型服务商。
+- **钩子、工具与界面**：注册 `workspace.create.after`、`workspace.archive.after`、`agent.create.after`、`agent.open.before`、`agent.turn.before`、`agent.turn.after`、`agent.close.after` 与 `agent.archive.after` 生命周期钩子；提供搜索、读取、保存、反馈与遗忘工具，以及侧边栏管理页、工作区面板、输入框模式切换、`/memory` 命令和设置页。
