@@ -122,14 +122,34 @@ export class HostSyncService {
   applySettings(nextConfig: HostSyncSettings): void {
     if (this.stopped) return;
     if (!nextConfig.enabled) this.activeAbort?.abort();
-    if (nextConfig.pairingTicket) {
+
+    let activationError: string | null = null;
+    if (nextConfig.enabled && nextConfig.pairingTicket) {
       try {
         this.keyStore.activate(nextConfig.pairingTicket, nextConfig.peerUrl);
       } catch (err) {
-        this.lastError = err instanceof Error ? err.message : String(err);
-        return;
+        activationError = err instanceof Error ? err.message : String(err);
       }
     }
+
+    if (activationError) {
+      this.activeAbort?.abort();
+      this.lastError = activationError;
+      // Still honor disable/listen-off switches and reconcile listener/timer, without adopting an unverified peer URL.
+      this.config = {
+        ...this.config,
+        enabled: nextConfig.enabled,
+        listenEnabled: nextConfig.enabled ? nextConfig.listenEnabled : false,
+        autoSyncEnabled: false,
+      };
+      this.lifecycleChain = this.lifecycleChain
+        .then(() => this.reconcileListenerAndTimer())
+        .catch((err) => {
+          console.error("[personal-memory] Failed to reconcile host sync settings:", err);
+        });
+      return;
+    }
+
     if (
       this.config.peerUrl !== nextConfig.peerUrl ||
       this.config.pairingTicket !== nextConfig.pairingTicket
@@ -523,8 +543,13 @@ export class HostSyncService {
     try {
       const registry = await this.resolveLocalProjectRegistry(overridePaseo);
       if (controller.signal.aborted) throw new Error("Sync canceled.");
-      // 1. Allocate persistent monotonic outbound sequence & build outbound snapshot OUTSIDE network wait
-      const { replicaId, sequence } = this.service.store.allocateHostSyncOutboundSeq();
+      // 1. Allocate persistent monotonic outbound sequence via writeQueue + async lock (never stall event loop), then build snapshot OUTSIDE network wait
+      const { replicaId, sequence } = await this.service.enqueueWrite(() =>
+        this.service.store.runWithLockAsync(() => {
+          if (controller.signal.aborted) throw new Error("Sync canceled.");
+          return this.service.store.allocateHostSyncOutboundSeq();
+        }),
+      );
       const outbound = this.service.store.buildHostSyncOutboundPayload(registry.projectKeyById);
 
       const requestEnvelope = encryptHostSyncEnvelope({

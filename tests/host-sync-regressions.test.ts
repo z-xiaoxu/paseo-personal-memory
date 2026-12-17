@@ -383,3 +383,57 @@ it("keeps one exact match when the two hosts favor different copies locally", as
   expect(a.active()).toHaveLength(1);
   expect(b.active()).toEqual(a.active());
 });
+
+it("still stops the HTTP listener when disabled even if a stale/corrupt pairing ticket fails activation", async () => {
+  const { b, peerUrl, key } = await pair();
+  expect(b.sync.getStatus().listening).toBe(true);
+  const { ticket } = await b.sync.preparePairing(peerUrl, key).catch(() => ({
+    ticket: "00000000-0000-4000-8000-000000000001",
+  }));
+  // Corrupt pending file so activate() throws
+  const { writeFileSync } = await import("node:fs");
+  const pathMod = await import("node:path");
+  writeFileSync(pathMod.join(b.homeDir, "sync.key.pending"), "{broken-json", { mode: 0o600 });
+
+  // Turning off listener with an active ticket must still stop the listener instead of early-returning
+  b.sync.applySettings({
+    ...DEFAULT_HOST_SYNC_SETTINGS,
+    enabled: true,
+    listenEnabled: false,
+    pairingTicket: ticket,
+  });
+  await b.sync.waitForReconcile();
+  expect(b.sync.getStatus().listening).toBe(false);
+  expect(b.sync.getStatus().lastError).not.toBeNull();
+});
+
+it("serializes outbound sequence allocation through enqueueWrite + async lock without deadlocking an in-flight async lock holder", async () => {
+  const { a, b } = await pair();
+  a.add("queued-item", { content: "sync after async lock releases" });
+
+  let releaseLock!: () => void;
+  const lockGate = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+  let lockAcquired!: () => void;
+  const acquiredPromise = new Promise<void>((resolve) => {
+    lockAcquired = resolve;
+  });
+
+  // Hold `.store.lock` across an async suspension (simulating `set-mode` RPC)
+  const holder = a.service.enqueueWrite(() =>
+    a.store.runWithLockAsync(async () => {
+      lockAcquired();
+      await lockGate;
+    }),
+  );
+  await acquiredPromise;
+
+  const syncPromise = a.sync.syncWithPeerNow(undefined, "manual");
+  // Release async lock shortly after sync starts; without enqueueWrite/runWithLockAsync this would stall 15s on Atomics.wait!
+  setTimeout(() => releaseLock(), 40);
+
+  const [res] = await Promise.all([syncPromise, holder]);
+  expect(res.ok).toBe(true);
+  expect(b.details().map((d) => d.title)).toContain("queued-item");
+});

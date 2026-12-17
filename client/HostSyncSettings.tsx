@@ -217,6 +217,7 @@ export function HostSyncSettingsPanel({ theme, config, enabled, saving, save }: 
         listenHost: next.listenHost,
         listenPort: next.listenPort,
         autoSyncEnabled: !!next.peerUrl && config.autoSyncEnabled,
+        ...(next.peerUrl !== config.peerUrl ? { pairingTicket: undefined } : {}),
       },
       undefined,
       () => {
