@@ -28,7 +28,7 @@ import { ActionButton, Badge } from "./components";
 import { memoryTranslations } from "./i18n";
 
 type Props = {
-  theme: PluginSurfaceProps["theme"];
+  theme: PluginSurfaceProps["theme"] & { fontSize?: { base?: number } };
   config: HostSyncSettings;
   enabled: boolean;
   saving: boolean;
@@ -125,6 +125,19 @@ export function HostSyncSettingsPanel({ theme, config, enabled, saving, save }: 
   const locked = busy || !enabledHere;
   const colors = theme.colors;
   const note = { color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
+  const inputProps = {
+    placeholderTextColor: colors.foregroundMuted,
+    style: {
+      color: colors.foreground,
+      backgroundColor: colors.surface0,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 8,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      fontSize: theme.fontSize?.base ?? 14,
+    },
+  };
   const row = {
     flexDirection: "row" as const,
     flexWrap: "wrap" as const,
@@ -482,6 +495,7 @@ export function HostSyncSettingsPanel({ theme, config, enabled, saving, save }: 
               <View style={block}>
                 <Text style={note}>{t("sync.inviteHint")}</Text>
                 <TextInput
+                  {...inputProps}
                   value={invite}
                   secureTextEntry
                   autoCapitalize="none"
@@ -563,6 +577,7 @@ export function HostSyncSettingsPanel({ theme, config, enabled, saving, save }: 
                         <View style={row}>
                           <View style={{ flex: 1, minWidth: 110 }}>
                             <TextInput
+                              {...inputProps}
                               value={aliasDrafts[p.id] ?? config.projectLinks?.[p.id] ?? ""}
                               editable={!locked}
                               autoCapitalize="none"
@@ -615,6 +630,7 @@ export function HostSyncSettingsPanel({ theme, config, enabled, saving, save }: 
               <View style={block}>
                 <Text style={note}>{t("sync.peerUrl")}</Text>
                 <TextInput
+                  {...inputProps}
                   value={url ?? config.peerUrl}
                   editable={!locked}
                   autoCapitalize="none"
@@ -628,6 +644,7 @@ export function HostSyncSettingsPanel({ theme, config, enabled, saving, save }: 
                     <View style={row}>
                       <View style={{ flex: 2, minWidth: 130 }}>
                         <TextInput
+                          {...inputProps}
                           value={listen ?? config.listenHost}
                           autoCapitalize="none"
                           autoCorrect={false}
@@ -637,6 +654,7 @@ export function HostSyncSettingsPanel({ theme, config, enabled, saving, save }: 
                       </View>
                       <View style={{ flex: 1, minWidth: 70 }}>
                         <TextInput
+                          {...inputProps}
                           value={port ?? String(config.listenPort)}
                           keyboardType="number-pad"
                           editable={!locked}
