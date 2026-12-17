@@ -399,7 +399,7 @@ export function registerMemoryRpcs(options: {
         status: null,
       };
     }
-    return scheduler.executeSchedule(scheduleId, paseo);
+    return scheduler.triggerScheduleFromRpc(scheduleId, paseo);
   });
 
   server.handle(getHostSyncStatusRpc, async (_input, { paseo }) => {
@@ -418,6 +418,7 @@ export function registerMemoryRpcs(options: {
         lastError: null,
         lastStats: null,
         nextScheduledAt: null,
+        suggestedListenHosts: [],
       };
     }
     return hostSync.getStatus();

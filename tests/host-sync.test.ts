@@ -8,13 +8,19 @@ import {
   encryptHostSyncEnvelope,
   generateHostSyncPairingKey,
 } from "../server/core/sync-crypto";
+import { runAgentScopeCompactionPrompt } from "../server/service/extractor";
 import { MemoryService } from "../server/service/memory-service";
+import { MemoryScheduleRunner } from "../server/service/scheduler";
 import {
   parseHostSyncPeerUrl,
   sendHostSyncExchange,
   validateHostSyncListenHost,
 } from "../server/service/sync-exchange";
 import { HostSyncService } from "../server/service/sync-service";
+import {
+  formatHostSyncPairingInvite,
+  parseHostSyncImportInput,
+} from "../shared/contracts";
 import {
   DEFAULT_HOST_SYNC_SETTINGS,
   PersonalMemorySettingsSchema,
@@ -384,5 +390,231 @@ describe("HostSync V3 Lite (Peer-to-Peer Encrypted Periodic Sync)", () => {
     const offlineTimerRes = await syncA.syncWithPeerNow(undefined, "timer");
     expect(offlineTimerRes.ok).toBe(true);
     expect(offlineTimerRes.summary).toMatch(/offline|unreachable/i);
+  });
+
+  it("propagates compaction superseding without duplication, isolates local LRU eviction, and parses pairing invites", async () => {
+    // 1. Pairing invite encode/decode (both full invite URI and raw Base64URL key)
+    const sampleKey = generateHostSyncPairingKey();
+    const invite = formatHostSyncPairingInvite({
+      pairingKey: sampleKey,
+      peerUrl: "http://10.37.113.119:38421/pmem-sync/exchange",
+    });
+    expect(invite.startsWith("pmem-sync://v1?")).toBe(true);
+    expect(parseHostSyncImportInput(invite)).toEqual({
+      pairingKey: sampleKey,
+      peerUrl: "http://10.37.113.119:38421",
+    });
+    expect(parseHostSyncImportInput(sampleKey)).toEqual({
+      pairingKey: sampleKey,
+      peerUrl: null,
+    });
+
+    // 2. Compaction superseding propagates cleanly while local LRU eviction stays isolated
+    const homeA = createTempHome("pmem-comp-a-");
+    const homeB = createTempHome("pmem-comp-b-");
+    const storeA = new MemoryStore({ homeDir: homeA, hostId: "host-a" });
+    const storeB = new MemoryStore({ homeDir: homeB, hostId: "host-b" });
+    const svcA = new MemoryService({ store: storeA });
+    const svcB = new MemoryService({ store: storeB });
+
+    const syncA = new HostSyncService({ service: svcA, homeDir: homeA, getPaseo: () => undefined });
+    const syncB = new HostSyncService({ service: svcB, homeDir: homeB, getPaseo: () => undefined });
+    activeServices.push(syncA, syncB);
+
+    const { pairingKey } = syncB.generatePairingKey();
+    syncA.setPairingKey(pairingKey);
+    const port = 49000 + Math.floor(Math.random() * 10000);
+    syncB.applySettings({
+      ...DEFAULT_HOST_SYNC_SETTINGS,
+      enabled: true,
+      listenEnabled: true,
+      listenHost: "127.0.0.1",
+      listenPort: port,
+    });
+    await syncB.waitForReconcile();
+    syncA.applySettings({
+      ...DEFAULT_HOST_SYNC_SETTINGS,
+      enabled: true,
+      peerUrl: `http://127.0.0.1:${port}`,
+    });
+    await syncA.waitForReconcile();
+
+    svcA.update({
+      createDetail: {
+        title: "回复风格 A1",
+        content: "请默认使用简体中文回复。",
+        category: "preference",
+        scope: { type: "global" },
+      },
+    });
+    svcA.update({
+      createDetail: {
+        title: "回复风格 A2",
+        content: "回答保持简洁并结论先行。",
+        category: "preference",
+        scope: { type: "global" },
+      },
+    });
+    svcA.update({
+      createDetail: {
+        title: "低优先级临时记录",
+        content: "在容量紧张的主机上会被本地 LRU 淘汰。",
+        category: "fact",
+        origin: "automatic",
+        importance: 0.1,
+        scope: { type: "global" },
+      },
+    });
+
+    expect((await syncA.syncWithPeerNow(undefined, "manual")).ok).toBe(true);
+    expect(svcB.getState().details.filter((d) => d.status === "active")).toHaveLength(3);
+
+    // Compact A1 + A2 on Host A
+    const a1 = svcA.getState().details.find((d) => d.title === "回复风格 A1")!;
+    const a2 = svcA.getState().details.find((d) => d.title === "回复风格 A2")!;
+    const compacted = await svcA.applyScheduledCompaction({ type: "global" }, [
+      {
+        sourceIds: [a1.id, a2.id],
+        title: "回复语言与风格规范",
+        category: "preference",
+        content: "默认使用简体中文回复，保持简洁并结论先行。",
+        keywords: ["简体中文", "简洁", "结论先行"],
+        importance: 0.9,
+      },
+    ]);
+    expect(compacted).toEqual({ mergedGroups: 1, supersededCount: 2 });
+
+    // Trigger local capacity LRU eviction on Host B (maxActiveMemories=10, add 8 filler entries)
+    for (let i = 1; i <= 8; i += 1) {
+      svcB.update({
+        createDetail: {
+          title: `Host B 本地高价值记忆 ${i}`,
+          content: `高优先级本地保留条目 ${i}`,
+          category: "decision",
+          origin: "explicit",
+          importance: 0.95,
+          scope: { type: "global" },
+        },
+      });
+    }
+    svcB.update({ settings: { maxActiveMemories: 10, inactiveGraceDays: 30 } });
+    storeB.consolidate();
+    const lruOnB = svcB.getState().details.find((d) => d.title === "低优先级临时记录")!;
+    expect(lruOnB.status).toBe("expired");
+
+    // Sync A <-> B
+    expect((await syncA.syncWithPeerNow(undefined, "manual")).ok).toBe(true);
+
+    // Host B must have superseded old A1/A2 and imported merged entry (no duplicate active explosion!)
+    const activeTitlesOnB = svcB
+      .getState()
+      .details.filter((d) => d.status === "active")
+      .map((d) => d.title);
+    expect(activeTitlesOnB).toContain("回复语言与风格规范");
+    expect(activeTitlesOnB).not.toContain("回复风格 A1");
+    expect(activeTitlesOnB).not.toContain("回复风格 A2");
+
+    // Host A's "低优先级临时记录" MUST stay active despite Host B's local LRU eviction!
+    const lruOnA = svcA.getState().details.find((d) => d.title === "低优先级临时记录")!;
+    expect(lruOnA.status).toBe("active");
+  });
+
+  it("normalizes >12 compaction keywords without failing and returns quickly for slow background compaction RPC", async () => {
+    const home = createTempHome("pmem-compact-rpc-");
+    const store = new MemoryStore({ homeDir: home, hostId: "host-compact" });
+    const svc = new MemoryService({ store });
+
+    for (let i = 1; i <= 4; i += 1) {
+      svc.update({
+        createDetail: {
+          title: `条目 ${i}`,
+          content: `测试内容 ${i}`,
+          category: "fact",
+          scope: { type: "global" },
+        },
+      });
+    }
+    const items = svc.getState().details;
+    const manyKeywords = Array.from({ length: 16 }, (_, i) => `kw-${i + 1}`);
+    const fakePaseo = {
+      providers: {
+        async snapshot() {
+          return {
+            entries: [{ provider: "codex", enabled: true, status: "ready" }],
+          };
+        },
+        async listModels() {
+          return {
+            models: [{ id: "gpt-5", label: "GPT-5", isDefault: true, isSelectable: true }],
+          };
+        },
+      },
+      agents: {
+        async create() {
+          return {
+            async waitForFinish() {
+              await new Promise((r) => setTimeout(r, 500));
+              return {
+                status: "idle",
+                lastMessage: JSON.stringify({
+                  merges: [
+                    {
+                      sourceIds: [items[0]!.id, items[1]!.id],
+                      title: "合并后的测试记忆",
+                      category: "fact",
+                      content: "合并了条目 1 和条目 2 的核心事实。",
+                      keywords: manyKeywords,
+                      importance: 0.85,
+                    },
+                  ],
+                }),
+              };
+            },
+            async archive() {},
+          };
+        },
+      },
+    } as any;
+
+    // 1. Direct prompt parsing clamps >12 keywords to 12 instead of throwing ZodError
+    const merges = await runAgentScopeCompactionPrompt({
+      paseo: fakePaseo,
+      providerSlashModel: "codex/gpt-5",
+      cwd: home,
+      scopeLabel: "Global",
+      memories: items,
+    });
+    expect(merges).toHaveLength(1);
+    expect(merges[0]!.keywords).toHaveLength(12);
+
+    // 2. triggerScheduleFromRpc returns promptly for slow agent-compact instead of hitting 30s RPC timeout
+    const runner = new MemoryScheduleRunner({
+      service: svc,
+      getPaseo: () => fakePaseo,
+    });
+    runner.syncSchedules([
+      {
+        id: "sched-compact-test",
+        name: "Test compact",
+        enabled: true,
+        kind: "agent-compact",
+        intervalHours: 24,
+        provider: "auto",
+        model: "",
+      },
+    ]);
+    const startedAt = Date.now();
+    const rpcRes = await runner.triggerScheduleFromRpc("sched-compact-test", fakePaseo);
+    const elapsedMs = Date.now() - startedAt;
+    expect(rpcRes.ok).toBe(true);
+    expect(elapsedMs).toBeLessThan(480);
+    expect(rpcRes.status?.running).toBe(true);
+
+    // Wait for background run to finish and verify clean completion
+    await new Promise((r) => setTimeout(r, 700));
+    const finalStatus = runner.getStatuses().find((s) => s.id === "sched-compact-test");
+    expect(finalStatus?.running).toBe(false);
+    expect(finalStatus?.lastError).toBeNull();
+    runner.stop();
   });
 });

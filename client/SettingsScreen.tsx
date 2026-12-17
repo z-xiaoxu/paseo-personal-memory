@@ -21,11 +21,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
+  formatHostSyncPairingInvite,
   generateHostSyncKeyRpc,
   getHostSyncStatusRpc,
   getScheduleStatusesRpc,
   getStateRpc,
   memoryChangesSubscription,
+  parseHostSyncImportInput,
   runHostSyncNowRpc,
   runScheduleNowRpc,
   setHostSyncKeyRpc,
@@ -41,6 +43,7 @@ import {
 } from "../shared/settings";
 import { ActionButton, Badge } from "./components";
 import { memoryTranslations } from "./i18n";
+import { copyTextToClipboard } from "./web";
 
 interface HostProviderOption {
   id: string;
@@ -252,12 +255,27 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   });
 
   const importHostSyncKeyMutation = useMutation({
-    mutationFn: (pairingKey: string) => setHostSyncKey({ pairingKey }),
-    onSuccess: () => {
+    mutationFn: async (rawInput: string) => {
+      const parsed = parseHostSyncImportInput(rawInput);
+      if (!parsed.pairingKey) {
+        throw new Error(t("settings.hostSyncToastInvalidInvite"));
+      }
+      const res = await setHostSyncKey({ pairingKey: parsed.pairingKey });
+      return { res, importedPeerUrl: parsed.peerUrl };
+    },
+    onSuccess: ({ importedPeerUrl }) => {
       setImportKeyDraft("");
       setRevealedPairingKey(null);
       void queryClient.invalidateQueries({ queryKey: ["personal-memory", "host-sync-status"] });
-      toast.show(t("settings.hostSyncToastKeyImported"), { variant: "success" });
+      if (importedPeerUrl) {
+        setPeerUrlDraft(null);
+        updateHostSyncPatch(
+          { enabled: true, peerUrl: importedPeerUrl },
+          t("settings.hostSyncToastKeyAndUrlImported", { url: importedPeerUrl }),
+        );
+      } else {
+        toast.show(t("settings.hostSyncToastKeyImported"), { variant: "success" });
+      }
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -425,6 +443,89 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const hostSyncValues = pluginValues.hostSync;
   const hostSyncStatus = hostSyncStatusQuery.data;
   const hostSyncRunning = Boolean(hostSyncStatus?.running) || runHostSyncMutation.isPending;
+  const suggestedListenHosts = hostSyncStatus?.suggestedListenHosts ?? [];
+  const isLoopbackListenHost =
+    hostSyncValues.listenHost === "127.0.0.1" ||
+    hostSyncValues.listenHost === "::1" ||
+    hostSyncValues.listenHost.toLowerCase() === "localhost";
+  const shareableListenEndpoint =
+    hostSyncValues.listenEnabled && !isLoopbackListenHost
+      ? `http://${hostSyncValues.listenHost}:${hostSyncValues.listenPort}`
+      : hostSyncValues.listenEnabled && suggestedListenHosts.length > 0
+        ? `http://${suggestedListenHosts[0]!.host}:${hostSyncValues.listenPort}`
+        : null;
+  const revealedInviteText = revealedPairingKey
+    ? formatHostSyncPairingInvite({
+        pairingKey: revealedPairingKey,
+        peerUrl: shareableListenEndpoint,
+      })
+    : null;
+
+  const commitPeerUrlDraft = () => {
+    if (peerUrlDraft === null || savingAny || !hostSyncValues.enabled) return;
+    const nextUrl = peerUrlDraft.trim();
+    if (nextUrl === hostSyncValues.peerUrl) {
+      setPeerUrlDraft(null);
+      return;
+    }
+    updateHostSyncPatch({ peerUrl: nextUrl }, undefined, () => setPeerUrlDraft(null));
+  };
+
+  const commitListenHostDraft = () => {
+    if (listenHostDraft === null || savingAny || !hostSyncValues.enabled) return;
+    const nextHost = listenHostDraft.trim();
+    if (!nextHost || nextHost === hostSyncValues.listenHost) {
+      setListenHostDraft(null);
+      return;
+    }
+    updateHostSyncPatch({ listenHost: nextHost }, undefined, () => setListenHostDraft(null));
+  };
+
+  const commitListenPortDraft = () => {
+    if (listenPortDraft === null || savingAny || !hostSyncValues.enabled) return;
+    const trimmed = listenPortDraft.trim();
+    if (trimmed === String(hostSyncValues.listenPort)) {
+      setListenPortDraft(null);
+      return;
+    }
+    const parsedPort = Number(trimmed);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+      toast.error(t("settings.hostSyncToastInvalidPort"));
+      return;
+    }
+    updateHostSyncPatch({ listenPort: parsedPort }, undefined, () => setListenPortDraft(null));
+  };
+
+  const handleCopyHostSyncText = async (text: string) => {
+    const copied = await copyTextToClipboard(text);
+    if (copied) {
+      toast.show(t("settings.hostSyncToastCopied"), { variant: "success" });
+    } else {
+      toast.show(t("settings.hostSyncToastCopyFallback"), { variant: "info" });
+    }
+  };
+
+  const hostSyncGuide: { text: string; tone: "muted" | "warning" | "success" } = !hostSyncValues.enabled
+    ? { text: t("settings.hostSyncGuideDisabled"), tone: "muted" }
+    : !hostSyncStatus?.keyConfigured
+      ? { text: t("settings.hostSyncGuideNeedKey"), tone: "warning" }
+      : hostSyncValues.listenEnabled && isLoopbackListenHost && suggestedListenHosts.length > 0
+        ? { text: t("settings.hostSyncGuideLoopbackWarn"), tone: "warning" }
+        : hostSyncValues.peerUrl.trim()
+          ? {
+              text: t("settings.hostSyncGuideReadyToSync", {
+                peerUrl: hostSyncValues.peerUrl.trim(),
+              }),
+              tone: "success",
+            }
+          : hostSyncValues.listenEnabled && hostSyncStatus?.listenAddress
+            ? {
+                text: t("settings.hostSyncGuideListenerReady", {
+                  address: hostSyncStatus.listenAddress,
+                }),
+                tone: "success",
+              }
+            : { text: t("settings.hostSyncGuideNeedPeerUrl"), tone: "warning" };
   const hostSyncIntervalStr = String(hostSyncValues.intervalHours);
   const baseHostSyncIntervalOptions = [
     { label: t("settings.interval1h"), value: "1" },
@@ -943,6 +1044,39 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             ) : null}
           </View>
 
+          <View
+            style={{
+              marginHorizontal: 16,
+              marginBottom: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor:
+                hostSyncGuide.tone === "warning"
+                  ? theme.colors.statusWarning
+                  : hostSyncGuide.tone === "success"
+                    ? theme.colors.statusSuccess
+                    : theme.colors.border,
+            }}
+          >
+            <Text
+              style={{
+                color:
+                  hostSyncGuide.tone === "warning"
+                    ? theme.colors.statusWarning
+                    : hostSyncGuide.tone === "success"
+                      ? theme.colors.statusSuccess
+                      : theme.colors.foregroundMuted,
+                fontSize: 12,
+                lineHeight: 17,
+              }}
+            >
+              {hostSyncGuide.text}
+            </Text>
+          </View>
+
           <SettingsSwitch
             label={t("settings.hostSyncEnableLabel")}
             hint={t("settings.hostSyncEnableHint")}
@@ -979,6 +1113,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 <TextInput
                   value={peerUrlDraft ?? hostSyncValues.peerUrl}
                   onChangeText={setPeerUrlDraft}
+                  onSubmitEditing={commitPeerUrlDraft}
+                  onBlur={commitPeerUrlDraft}
                   placeholder={t("settings.hostSyncPeerUrlPlaceholder")}
                   editable={!savingAny && hostSyncValues.enabled}
                 />
@@ -994,13 +1130,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                   peerUrlDraft.trim() === hostSyncValues.peerUrl
                 }
                 theme={theme}
-                onPress={() =>
-                  updateHostSyncPatch(
-                    { peerUrl: (peerUrlDraft ?? "").trim() },
-                    undefined,
-                    () => setPeerUrlDraft(null),
-                  )
-                }
+                onPress={commitPeerUrlDraft}
               />
             </View>
           </SettingsRow>
@@ -1019,33 +1149,65 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 label={t("settings.hostSyncListenHostLabel")}
                 hint={t("settings.hostSyncListenHostHint")}
               >
-                <View style={{ flexDirection: "row", gap: 8, alignItems: "center", flex: 1 }}>
-                  <View style={{ flex: 1 }}>
-                    <TextInput
-                      value={listenHostDraft ?? hostSyncValues.listenHost}
-                      onChangeText={setListenHostDraft}
-                      placeholder="127.0.0.1"
-                      editable={!savingAny && hostSyncValues.enabled}
+                <View style={{ gap: 8, flex: 1 }}>
+                  <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+                    <View style={{ flex: 1 }}>
+                      <TextInput
+                        value={listenHostDraft ?? hostSyncValues.listenHost}
+                        onChangeText={setListenHostDraft}
+                        onSubmitEditing={commitListenHostDraft}
+                        onBlur={commitListenHostDraft}
+                        placeholder="127.0.0.1"
+                        editable={!savingAny && hostSyncValues.enabled}
+                      />
+                    </View>
+                    <ActionButton
+                      label={t("common.save")}
+                      icon="Check"
+                      disabled={
+                        savingAny ||
+                        !hostSyncValues.enabled ||
+                        listenHostDraft === null ||
+                        listenHostDraft.trim() === hostSyncValues.listenHost
+                      }
+                      theme={theme}
+                      onPress={commitListenHostDraft}
                     />
                   </View>
-                  <ActionButton
-                    label={t("common.save")}
-                    icon="Check"
-                    disabled={
-                      savingAny ||
-                      !hostSyncValues.enabled ||
-                      listenHostDraft === null ||
-                      listenHostDraft.trim() === hostSyncValues.listenHost
-                    }
-                    theme={theme}
-                    onPress={() => {
-                      const nextHost = (listenHostDraft ?? "").trim();
-                      if (!nextHost) return;
-                      updateHostSyncPatch({ listenHost: nextHost }, undefined, () =>
-                        setListenHostDraft(null),
-                      );
-                    }}
-                  />
+                  {suggestedListenHosts.length > 0 ? (
+                    <View style={{ gap: 4 }}>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        {t("settings.hostSyncQuickPickListenHost")}
+                      </Text>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                        {suggestedListenHosts.map((item) => (
+                          <ActionButton
+                            key={item.host}
+                            label={item.label}
+                            icon="Network"
+                            tone={hostSyncValues.listenHost === item.host ? "primary" : "default"}
+                            disabled={savingAny || hostSyncValues.listenHost === item.host}
+                            theme={theme}
+                            onPress={() => {
+                              setListenHostDraft(null);
+                              updateHostSyncPatch({ listenHost: item.host });
+                            }}
+                          />
+                        ))}
+                        <ActionButton
+                          label={t("settings.hostSyncLoopbackOption")}
+                          icon="Laptop"
+                          tone={hostSyncValues.listenHost === "127.0.0.1" ? "primary" : "default"}
+                          disabled={savingAny || hostSyncValues.listenHost === "127.0.0.1"}
+                          theme={theme}
+                          onPress={() => {
+                            setListenHostDraft(null);
+                            updateHostSyncPatch({ listenHost: "127.0.0.1" });
+                          }}
+                        />
+                      </View>
+                    </View>
+                  ) : null}
                 </View>
               </SettingsRow>
 
@@ -1058,6 +1220,8 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     <TextInput
                       value={listenPortDraft ?? String(hostSyncValues.listenPort)}
                       onChangeText={setListenPortDraft}
+                      onSubmitEditing={commitListenPortDraft}
+                      onBlur={commitListenPortDraft}
                       placeholder="38421"
                       editable={!savingAny && hostSyncValues.enabled}
                     />
@@ -1072,20 +1236,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                       listenPortDraft.trim() === String(hostSyncValues.listenPort)
                     }
                     theme={theme}
-                    onPress={() => {
-                      const parsedPort = Number((listenPortDraft ?? "").trim());
-                      if (
-                        !Number.isInteger(parsedPort) ||
-                        parsedPort < 1024 ||
-                        parsedPort > 65535
-                      ) {
-                        toast.error(t("settings.hostSyncToastInvalidPort"));
-                        return;
-                      }
-                      updateHostSyncPatch({ listenPort: parsedPort }, undefined, () =>
-                        setListenPortDraft(null),
-                      );
-                    }}
+                    onPress={commitListenPortDraft}
                   />
                 </View>
               </SettingsRow>
@@ -1106,6 +1257,23 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                   theme={theme}
                   onPress={() => generateHostSyncKeyMutation.mutate()}
                 />
+                {revealedPairingKey && shareableListenEndpoint && revealedInviteText ? (
+                  <ActionButton
+                    label={t("settings.hostSyncCopyInvite")}
+                    icon="Copy"
+                    tone="primary"
+                    theme={theme}
+                    onPress={() => void handleCopyHostSyncText(revealedInviteText)}
+                  />
+                ) : null}
+                {revealedPairingKey ? (
+                  <ActionButton
+                    label={t("settings.hostSyncCopyKeyOnly")}
+                    icon="Copy"
+                    theme={theme}
+                    onPress={() => void handleCopyHostSyncText(revealedPairingKey)}
+                  />
+                ) : null}
               </View>
               {revealedPairingKey ? (
                 <View
@@ -1127,7 +1295,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                       fontFamily: "monospace",
                     }}
                   >
-                    {revealedPairingKey}
+                    {revealedInviteText ?? revealedPairingKey}
                   </Text>
                 </View>
               ) : null}
@@ -1136,6 +1304,11 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                   <TextInput
                     value={importKeyDraft}
                     onChangeText={setImportKeyDraft}
+                    onSubmitEditing={() => {
+                      const trimmed = importKeyDraft.trim();
+                      if (!trimmed || savingAny || importHostSyncKeyMutation.isPending) return;
+                      importHostSyncKeyMutation.mutate(trimmed);
+                    }}
                     placeholder={t("settings.hostSyncKeyPlaceholder")}
                     editable={!savingAny && !importHostSyncKeyMutation.isPending}
                   />
@@ -1143,6 +1316,7 @@ export function MemorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 <ActionButton
                   label={t("settings.hostSyncImportKey")}
                   icon="Download"
+                  tone={importKeyDraft.trim().length > 0 ? "primary" : "default"}
                   disabled={
                     savingAny ||
                     importHostSyncKeyMutation.isPending ||

@@ -538,6 +538,53 @@ export class MemoryScheduleRunner {
     }
   }
 
+  async triggerScheduleFromRpc(
+    scheduleId: string,
+    overridePaseo?: PaseoApi,
+  ): Promise<{ ok: boolean; summary: string; status: MemoryScheduleStatusItem | null }> {
+    const sched = this.schedules.find((s) => s.id === scheduleId);
+    if (!sched || sched.kind !== "agent-compact") {
+      return this.executeSchedule(scheduleId, overridePaseo, "manual");
+    }
+
+    const runPromise = this.executeSchedule(scheduleId, overridePaseo, "manual");
+    let settled = false;
+    runPromise
+      .then(() => {
+        settled = true;
+      })
+      .catch(() => {
+        settled = true;
+      });
+
+    const QUICK_SETTLE_MS = 350;
+    const quickResult = await Promise.race([
+      runPromise.then((res) => ({ kind: "done" as const, res })),
+      new Promise<{ kind: "running" }>((resolve) => {
+        setTimeout(() => resolve({ kind: "running" }), QUICK_SETTLE_MS);
+      }),
+    ]);
+
+    if (quickResult.kind === "done") {
+      return quickResult.res;
+    }
+
+    const liveStatus = this.statuses.get(scheduleId) ?? null;
+    if (settled && liveStatus && !liveStatus.running) {
+      return {
+        ok: !liveStatus.lastError,
+        summary: liveStatus.lastError ?? liveStatus.lastSummary ?? "Completed.",
+        status: liveStatus,
+      };
+    }
+
+    return {
+      ok: true,
+      summary: "Background compaction started; progress will refresh automatically.",
+      status: liveStatus,
+    };
+  }
+
   stop(): void {
     this.stopped = true;
     if (this.wakeTimer) {

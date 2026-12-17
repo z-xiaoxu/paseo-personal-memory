@@ -204,6 +204,12 @@ export const HostSyncRunStatsSchema = z.object({
 });
 export type HostSyncRunStats = z.infer<typeof HostSyncRunStatsSchema>;
 
+export const HostSyncSuggestedHostSchema = z.object({
+  host: z.string(),
+  label: z.string(),
+});
+export type HostSyncSuggestedHost = z.infer<typeof HostSyncSuggestedHostSchema>;
+
 export const HostSyncStatusSchema = z.object({
   enabled: z.boolean(),
   replicaId: z.string(),
@@ -217,8 +223,40 @@ export const HostSyncStatusSchema = z.object({
   lastError: z.string().nullable(),
   lastStats: HostSyncRunStatsSchema.nullable(),
   nextScheduledAt: z.string().nullable(),
+  suggestedListenHosts: z.array(HostSyncSuggestedHostSchema).default([]),
 });
 export type HostSyncStatus = z.infer<typeof HostSyncStatusSchema>;
+
+const HOST_SYNC_INVITE_PREFIX = "pmem-sync://v1?";
+
+export function formatHostSyncPairingInvite(input: {
+  pairingKey: string;
+  peerUrl?: string | null;
+}): string {
+  const key = input.pairingKey.trim();
+  const rawUrl = input.peerUrl?.trim();
+  if (!rawUrl) {
+    return key;
+  }
+  const normalizedUrl = rawUrl.replace(/\/pmem-sync\/exchange\/?$/i, "").replace(/\/+$/, "");
+  return `${HOST_SYNC_INVITE_PREFIX}url=${encodeURIComponent(normalizedUrl)}&key=${encodeURIComponent(key)}`;
+}
+
+export function parseHostSyncImportInput(raw: string): {
+  pairingKey: string;
+  peerUrl: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith(HOST_SYNC_INVITE_PREFIX)) {
+    return { pairingKey: trimmed, peerUrl: null };
+  }
+  const query = trimmed.slice(HOST_SYNC_INVITE_PREFIX.length);
+  const params = new URLSearchParams(query);
+  const key = (params.get("key") ?? "").trim();
+  const rawUrl = (params.get("url") ?? "").trim();
+  const peerUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : null;
+  return { pairingKey: key, peerUrl };
+}
 
 export const getHostSyncStatusRpc = defineRpc({
   name: "memory.get_host_sync_status",

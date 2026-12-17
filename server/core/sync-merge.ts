@@ -356,8 +356,8 @@ export function planHostSyncMerge(input: {
     }
 
     const localVersion: MemorySyncVersion = existing.syncVersion ?? {
-      counter: 0,
-      replicaId: input.localReplicaId,
+      counter: 1,
+      replicaId: existing.syncOrigin?.hostId ?? input.localReplicaId,
     };
     const cmp = compareSyncVersions(incomingDetail.version, localVersion);
     const incomingWinsContent = cmp > 0;

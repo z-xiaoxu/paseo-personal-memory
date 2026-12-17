@@ -1,6 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import {
   EncryptedHostSyncEnvelopeSchema,
   type EncryptedHostSyncEnvelope,
@@ -31,6 +32,49 @@ function isPrivateOrLoopbackIpv4(ip: string): boolean {
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale 100.64.0.0/10
   if (a === 169 && b === 254) return true; // Link-local 169.254.0.0/16
   return false;
+}
+
+function classifySuggestedIpv4Priority(ip: string): number {
+  const [a, b] = ip.split(".").map((n) => Number(n));
+  if (a === 100 && b !== undefined && b >= 64 && b <= 127) return 0; // Tailscale / CGNAT
+  if (a === 10) return 1; // RFC 1918 10/8
+  if (a === 192 && b === 168) return 2; // RFC 1918 192.168/16
+  if (a === 172 && b !== undefined && b >= 16 && b <= 31) return 3; // RFC 1918 172.16/12
+  return 4;
+}
+
+/**
+ * Detects non-loopback private LAN / Tailscale IPv4 addresses bound to local interfaces
+ * so users can pick a reachable listen address in one click instead of editing `127.0.0.1` manually.
+ */
+export function detectSuggestedListenHosts(): Array<{ host: string; label: string }> {
+  const found: Array<{ host: string; label: string; priority: number }> = [];
+  const seen = new Set<string>();
+  let ifaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  try {
+    ifaces = os.networkInterfaces();
+  } catch {
+    return [];
+  }
+  for (const [ifaceName, entries] of Object.entries(ifaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.internal) continue;
+      if (info.family !== "IPv4") continue;
+      const ip = info.address.trim();
+      if (!ip || seen.has(ip)) continue;
+      if (!isPrivateOrLoopbackIpv4(ip)) continue;
+      if (ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+      seen.add(ip);
+      found.push({
+        host: ip,
+        label: `${ip} (${ifaceName})`,
+        priority: classifySuggestedIpv4Priority(ip),
+      });
+    }
+  }
+  found.sort((a, b) => a.priority - b.priority || a.host.localeCompare(b.host));
+  return found.slice(0, 4).map(({ host, label }) => ({ host, label }));
 }
 
 function isPrivateOrLoopbackIpv6(ip: string): boolean {

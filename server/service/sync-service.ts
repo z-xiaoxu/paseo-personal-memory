@@ -14,6 +14,7 @@ import {
 import type { PaseoApi } from "../paseo-types";
 import type { MemoryService } from "./memory-service";
 import {
+  detectSuggestedListenHosts,
   HostSyncHttpError,
   HostSyncHttpServer,
   parseHostSyncPeerUrl,
@@ -134,6 +135,7 @@ export class HostSyncService {
       lastStats: this.lastStats,
       nextScheduledAt:
         this.nextDueAtMs !== null ? new Date(this.nextDueAtMs).toISOString() : null,
+      suggestedListenHosts: detectSuggestedListenHosts(),
     };
   }
 

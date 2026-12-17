@@ -1707,6 +1707,7 @@ export class MemoryStore {
         for (const src of sourceEntries) {
           src.status = "superseded";
           src.updatedAt = ts;
+          src.syncVersion = this.nextHostSyncVersionUnlocked();
           consumedIds.add(src.id);
           supersededCount += 1;
           if (src.scope.type === "global") touchedGlobal = true;
@@ -1725,6 +1726,15 @@ export class MemoryStore {
         }
 
         const newId = this.generateNonCollidingId();
+        const uniqueProjectKeys = uniqueStrings(
+          sourceEntries
+            .map((s) => s.syncProjectKey ?? "")
+            .filter((k) => k.length > 0),
+        );
+        const inheritedProjectKey =
+          normalizedScope.type === "project" && uniqueProjectKeys.length === 1
+            ? uniqueProjectKeys[0]
+            : undefined;
         const mergedEntry: MemoryCatalogDetail = {
           id: newId,
           title: cleanTitle,
@@ -1734,6 +1744,7 @@ export class MemoryStore {
           sourceAgentIds: uniqueStrings([...allAgents, sourceAgentId]),
           createdAt: ts,
           updatedAt: ts,
+          contentUpdatedAt: ts,
           lastAccessedAt: lastUsedAtMax,
           scope: normalizedScope,
           origin: anyExplicit ? "explicit" : "automatic",
@@ -1750,6 +1761,8 @@ export class MemoryStore {
           sensitive: sourceEntries.some((s) => s.sensitive),
           encrypted: this.catalog.settings.encryptAtRest,
           syncOrigin: { hostId: this.catalog.hostId, memoryId: newId },
+          syncVersion: this.nextHostSyncVersionUnlocked(),
+          ...(inheritedProjectKey ? { syncProjectKey: inheritedProjectKey } : {}),
         };
         this.writeNewDetailContent(newId, cleanContent, this.catalog.settings.encryptAtRest);
         this.catalog.details.push(mergedEntry);
@@ -2570,6 +2583,7 @@ export class MemoryStore {
         if (Number.isFinite(untilMs) && untilMs <= nowMs) {
           entry.status = "expired";
           entry.updatedAt = ts;
+          entry.syncVersion = this.nextHostSyncVersionUnlocked();
           expiredCount += 1;
           if (entry.scope.type === "global") touchedGlobal = true;
           continue;
@@ -2616,10 +2630,12 @@ export class MemoryStore {
         return b.updatedAt.localeCompare(a.updatedAt);
       });
       const keeper = bucket[0]!;
+      let mergedAnyDup = false;
       for (let i = 1; i < bucket.length; i += 1) {
         const dup = bucket[i]!;
         dup.status = "superseded";
         dup.updatedAt = ts;
+        dup.syncVersion = this.nextHostSyncVersionUnlocked();
         keeper.keywords = uniqueStrings([...keeper.keywords, ...dup.keywords]).slice(0, 12);
         keeper.sourceAgentIds = uniqueStrings([...keeper.sourceAgentIds, ...dup.sourceAgentIds]);
         keeper.useCount += dup.useCount;
@@ -2627,6 +2643,10 @@ export class MemoryStore {
         keeper.unhelpfulCount += dup.unhelpfulCount;
         if (dup.origin === "explicit") keeper.origin = "explicit";
         if (dup.scope.type === "global") touchedGlobal = true;
+        mergedAnyDup = true;
+      }
+      if (mergedAnyDup) {
+        keeper.syncVersion = this.nextHostSyncVersionUnlocked();
       }
     }
 

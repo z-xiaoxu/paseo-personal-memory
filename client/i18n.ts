@@ -282,9 +282,29 @@ export const memoryTranslations = defineTranslations({
           "32-byte AES-256-GCM key stored only in local ~/.personal-memory/sync.key (0600). Generate on one host and import the same key on the peer",
         hostSyncGenerateKey: "Generate Key",
         hostSyncImportKey: "Import Key",
-        hostSyncKeyPlaceholder: "Paste Base64URL pairing key from peer host",
+        hostSyncKeyPlaceholder: "Paste pairing invite (pmem-sync://...) or Base64URL key",
         hostSyncGeneratedNotice:
           "New pairing key generated (copy now — shown once, then stored only in sync.key):",
+        hostSyncCopyInvite: "Copy Pairing Invite (URL + Key)",
+        hostSyncCopyKeyOnly: "Copy Key Only",
+        hostSyncToastCopied: "Copied to clipboard",
+        hostSyncToastCopyFallback: "Clipboard unavailable here — select and copy the text above",
+        hostSyncToastKeyAndUrlImported: "Pairing key imported and peer URL set to {{url}}",
+        hostSyncToastInvalidInvite: "Invalid pairing invite: missing key.",
+        hostSyncQuickPickListenHost: "Quick pick local interface:",
+        hostSyncLoopbackOption: "127.0.0.1 (Local / SSH tunnel)",
+        hostSyncGuideDisabled:
+          "Tip: Enable listening & generate a pairing invite on one host (e.g. remote devbox), then paste it on the other host for automatic two-way sync.",
+        hostSyncGuideNeedKey:
+          "Next step: Click \"Generate Key\" on the listening host, or paste the pairing invite / key from your peer host below.",
+        hostSyncGuideLoopbackWarn:
+          "Listening on 127.0.0.1 only — other hosts cannot connect directly. Pick a private LAN/Tailscale IP below unless using an SSH tunnel.",
+        hostSyncGuideNeedPeerUrl:
+          "Next step: Enter the peer sync URL (or paste a pairing invite from the listening host to auto-fill it), then click \"Sync Now\".",
+        hostSyncGuideListenerReady:
+          "Ready as receiver ({{address}}). Start sync from the peer host for two-way merging — no need to set a Peer URL on both sides.",
+        hostSyncGuideReadyToSync:
+          "Ready to sync with {{peerUrl}}. Click \"Sync Now\" above to run a two-way encrypted merge.",
         hostSyncReplicaMeta: "Replica ID: {{replicaId}}",
         hostSyncListenMeta: "Endpoint: {{address}}",
         hostSyncNextRun: "Next scheduled sync: {{time}}",
@@ -570,9 +590,29 @@ export const memoryTranslations = defineTranslations({
           "32 字节 AES-256-GCM 端到端加密密钥，仅存在本机 ~/.personal-memory/sync.key (0600)。在一台主机生成后导入另一台即可",
         hostSyncGenerateKey: "生成配对码",
         hostSyncImportKey: "导入配对码",
-        hostSyncKeyPlaceholder: "粘贴从另一台主机复制的 Base64URL 配对码",
+        hostSyncKeyPlaceholder: "粘贴配对口令（pmem-sync://...）或 Base64URL 配对码",
         hostSyncGeneratedNotice:
           "已生成新配对码（请立即复制给另一台主机，刷新后仅保存在 sync.key 不再明文展示）：",
+        hostSyncCopyInvite: "一键复制配对口令（含地址）",
+        hostSyncCopyKeyOnly: "仅复制配对码",
+        hostSyncToastCopied: "已复制到剪贴板",
+        hostSyncToastCopyFallback: "当前环境不支持自动复制，请长按或手动选中上方文本复制",
+        hostSyncToastKeyAndUrlImported: "已导入配对码并自动填入对端地址：{{url}}",
+        hostSyncToastInvalidInvite: "配对口令格式无效：缺少配对密钥。",
+        hostSyncQuickPickListenHost: "本机可用内网地址（点击切换）：",
+        hostSyncLoopbackOption: "127.0.0.1（仅本机 / SSH隧道）",
+        hostSyncGuideDisabled:
+          "用法：只需在其中一台主机（如常在线的 DevBox）开启监听并复制配对口令，在另一台主机粘贴导入即可完成双向同步。",
+        hostSyncGuideNeedKey:
+          "还差一步：在接收端点击「生成配对码」，或在发起端粘贴导入对端复制的配对口令。",
+        hostSyncGuideLoopbackWarn:
+          "当前仅监听 127.0.0.1，其他主机无法直连。如果两台主机同在内网或 Tailscale 中，直接点击下方本机内网 IP 即可切换。",
+        hostSyncGuideNeedPeerUrl:
+          "还差一步：填入对端主机同步地址（或直接粘贴对端复制的配对口令自动填入），即可点击「立即同步」。",
+        hostSyncGuideListenerReady:
+          "当前已作为接收端就绪（{{address}}），在另一台主机发起同步即会自动双向合并，无需两边互填对端地址。",
+        hostSyncGuideReadyToSync:
+          "配置已就绪，点击右上角「立即同步」即可与 {{peerUrl}} 双向加密合并。",
         hostSyncReplicaMeta: "本机副本 ID: {{replicaId}}",
         hostSyncListenMeta: "监听端点: {{address}}",
         hostSyncNextRun: "下次定时同步: {{time}}",
