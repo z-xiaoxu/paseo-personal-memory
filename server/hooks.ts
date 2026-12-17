@@ -576,7 +576,11 @@ export function registerMemoryHooks({
 
             const settings = getSettings();
             const storeEnabled = service.store.getSettings().enabled;
-            const shouldPromote = storeEnabled && settings.promoteWorkspaceOnArchive;
+            if (!storeEnabled) {
+              // Global memory is disabled: keep the recorded archive epoch guard, but do NOT expire or mutate historical memories.
+              return;
+            }
+            const shouldPromote = settings.promoteWorkspaceOnArchive;
             const rawProjectId = workspace.projectId?.trim() || undefined;
 
             let authoritativeProjectId: string | undefined;

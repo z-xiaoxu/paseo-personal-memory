@@ -1,10 +1,12 @@
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { MemoryDetail, MemoryScope } from "../../shared/memory-types";
+import { computeMemoryRetentionScore } from "./model";
 import { describeMemoryScope } from "./policy";
 import { assertWithinPinnedRoot } from "./private-files";
 
 const MAX_MEMORY_OVERVIEW_LENGTH = 180;
+const MAX_TOTAL_DOCUMENT_DETAILS = 40;
 
 function markdownValue(value: string): string {
   return JSON.stringify(value);
@@ -154,12 +156,19 @@ export function buildMemoryTotalDocument(input: BuildMemoryTotalDocumentInput): 
     );
   }
 
-  const visibleDetails = [...input.details].sort((left, right) =>
-    right.updatedAt.localeCompare(left.updatedAt),
-  );
+  const nowMs = Date.now();
+  const visibleDetails = [...input.details].sort((left, right) => {
+    const scoreDiff =
+      computeMemoryRetentionScore(right, nowMs) - computeMemoryRetentionScore(left, nowMs);
+    if (scoreDiff !== 0) return scoreDiff;
+    return right.updatedAt.localeCompare(left.updatedAt);
+  });
+
+  const renderedDetails = visibleDetails.slice(0, MAX_TOTAL_DOCUMENT_DETAILS);
+  const omittedCount = Math.max(0, visibleDetails.length - renderedDetails.length);
 
   let detailCount = 0;
-  for (const detail of visibleDetails) {
+  for (const detail of renderedDetails) {
     const relativePath = relativeMemoryDocumentPath({
       totalDocumentPath: input.totalDocumentPath,
       memoryRoot: input.memoryRoot,
@@ -178,6 +187,13 @@ export function buildMemoryTotalDocument(input: BuildMemoryTotalDocumentInput): 
       `- source_agents: ${markdownValue(detail.sourceAgentIds.join(", "))}`,
       `- updated_at: ${markdownValue(detail.updatedAt)}`,
       `- relative_path: ${markdownValue(relativePath)}`,
+      "",
+    );
+  }
+
+  if (omittedCount > 0) {
+    lines.push(
+      `_Showing top ${detailCount} highest-value active memories; ${omittedCount} more active ${omittedCount === 1 ? "entry is" : "entries are"} omitted to keep this index compact. Call \`memory_search\` to query all active memories._`,
       "",
     );
   }

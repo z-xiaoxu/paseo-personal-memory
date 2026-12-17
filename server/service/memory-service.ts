@@ -16,7 +16,11 @@ import {
   resolveScopePolicies,
   selectMemoryScope,
 } from "../core/policy";
-import { retrieveRelevantMemoryMatches, type MemoryRetrievalMatch } from "../core/retrieval";
+import {
+  matchMemoriesForForget,
+  retrieveRelevantMemoryMatches,
+  type MemoryRetrievalMatch,
+} from "../core/retrieval";
 import {
   containsSensitivePersonalData,
   validateMemoryFieldsSafety,
@@ -866,6 +870,7 @@ export class MemoryService {
       keywords: string[];
       scope: MemoryScope;
       importance: number;
+      origin?: "automatic" | "explicit";
     },
   ): MemoryDetail {
     const normalizedScope = normalizeMemoryScope(input.scope);
@@ -898,25 +903,41 @@ export class MemoryService {
         );
       }
 
-      const updated = this.update({
-        createDetail: {
-          title: input.title,
-          content: input.content,
-          category: input.category,
-          keywords: input.keywords,
-          scope: normalizedScope,
-          origin: "explicit",
-          importance: input.importance,
-          sensitive: containsSensitivePersonalData(`${input.title}\n${input.content}`),
-          sourceAgentId: agent.agentId,
-        },
+      // Agent-initiated saves default to `automatic` so idle TTL & negative-feedback eviction apply.
+      // Subagents never receive explicit protection.
+      const effectiveOrigin = agent.isSubagent ? "automatic" : (input.origin ?? "automatic");
+
+      const outcome = this.store.upsertExtractedMemoryWithStatus({
+        title: input.title,
+        content: input.content,
+        category: input.category,
+        keywords: input.keywords,
+        confidence: 1,
+        importance: input.importance,
+        scope: normalizedScope,
+        origin: effectiveOrigin,
+        sensitive: containsSensitivePersonalData(`${input.title}\n${input.content}`),
+        sourceAgentId: agent.agentId,
       });
 
-      const created = updated.details[updated.details.length - 1];
-      if (!created) {
+      if (!outcome.detail) {
         throw new Error("Failed to persist memory.");
       }
-      return created;
+
+      if (outcome.changed) {
+        const afterSave = this.store.getState();
+        if (
+          settings.autoConsolidate &&
+          afterSave.statusCounts.active > settings.maxActiveMemories
+        ) {
+          this.store.consolidate();
+        }
+        const finalState = this.store.getState();
+        this.refreshTrackedIndexes(finalState);
+        this.onChanged(finalState);
+      }
+
+      return outcome.detail;
     });
   }
 
@@ -992,12 +1013,8 @@ export class MemoryService {
 
       if (input.query?.trim()) {
         const scopedDetails = this.store.getDetailsForScopes(context.scopes);
-        const matches = retrieveRelevantMemoryMatches(input.query.trim(), scopedDetails, {
-          limit: 10,
-          maxCandidates: settings.maxCandidates,
-          scopes: context.scopes,
-        });
-        const matchedIds = matches.map((m) => m.detail.id);
+        const matches = matchMemoriesForForget(input.query.trim(), scopedDetails, context.scopes);
+        const matchedIds = matches.slice(0, 10).map((d) => d.id);
         if (matchedIds.length > 0) {
           this.update({ deleteDetailIds: matchedIds });
         }
@@ -1040,10 +1057,12 @@ export class MemoryService {
       let expiredCount = 0;
 
       for (const detail of wsDetails) {
+        const negativeDominated = detail.unhelpfulCount > detail.helpfulCount;
         const isHighValue =
-          detail.category === "decision" ||
-          detail.helpfulCount > 0 ||
-          detail.importance >= 0.8;
+          !negativeDominated &&
+          (detail.category === "decision" ||
+            detail.helpfulCount > 0 ||
+            detail.importance >= 0.8);
 
         if (promoteHighValue && projectId?.trim() && isHighValue) {
           this.store.update({
@@ -1372,11 +1391,9 @@ export class MemoryService {
         const scopedDetails = this.store.getDetailsForScopes(context.scopes);
         const memoryIds = command.all
           ? scopedDetails.map((d) => d.id)
-          : retrieveRelevantMemoryMatches(command.query, scopedDetails, {
-              limit: 12,
-              maxCandidates: 50,
-              scopes: context.scopes,
-            }).map((m) => m.detail.id);
+          : matchMemoriesForForget(command.query, scopedDetails, context.scopes)
+              .slice(0, 12)
+              .map((d) => d.id);
 
         let reply: string;
         if (memoryIds.length === 0) {

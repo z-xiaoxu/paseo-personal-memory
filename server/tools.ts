@@ -16,6 +16,7 @@ import {
 } from "../shared/memory-types";
 import { MEMORY_MODE_METADATA_KEY } from "../shared/settings";
 import { describeMemoryScope } from "./core/policy";
+import { buildRelevantSnippet } from "./core/retrieval";
 import { validateMemoryFieldsSafety } from "./core/safety";
 import type { WorkspaceProjectResolver } from "./project-resolver";
 import { SUMMARY_MEMORY_ID, type AgentContextInput, type MemoryService } from "./service/memory-service";
@@ -329,7 +330,7 @@ export function createMemoryAgentTools(
           reasons: m.reasons,
           sourceAgents: m.detail.sourceAgentIds,
           updatedAt: m.detail.updatedAt,
-          snippet: m.detail.content.slice(0, 220),
+          snippet: buildRelevantSnippet(m.detail.content, query, 220),
         }));
 
         if (items.length === 0) {
@@ -339,65 +340,17 @@ export function createMemoryAgentTools(
           };
         }
 
-        let finalItems = items;
-        // Record query-dimension access ONLY when session remains in writable `on` mode; `read-only` performs zero disk/lock writes!
-        if (resolved.mode === "on") {
-          await recordLiveVerifiedToolAccess({
-            agent,
-            paseo,
-            projectResolver,
-            service,
-            signal,
-            memoryIds: items.slice(0, 3).map((item) => item.id),
-          }).catch(() => undefined);
-
-          assertNotAborted(signal);
-          const postCtx = await resolveAgentContextFromToolCall(agent, paseo, projectResolver, {
-            verifyLiveHostMetadata: true,
-          });
-          assertNotAborted(signal);
-          service.syncAgentModeFromMetadata(postCtx.agentId, postCtx.modeOverride, {
-            touchDiskIndexes: false,
-          });
-          const postState = service.getState();
-          const postResolved = service.resolveAgentContext(postCtx, postState);
-          if (!postState.settings.enabled || postResolved.mode === "off") {
-            return {
-              isError: true,
-              text: "Shared memory is currently disabled for this session.",
-            };
-          }
-          const refreshedMatches = service.search(query, postCtx, {
-            limit: limit ?? 5,
-            scopeType,
-          });
-          finalItems = refreshedMatches.map((m) => ({
-            id: m.detail.id,
-            title: m.detail.title,
-            category: m.detail.category,
-            scope: describeMemoryScope(m.detail.scope),
-            score: Number(m.score.toFixed(3)),
-            reasons: m.reasons,
-            sourceAgents: m.detail.sourceAgentIds,
-            updatedAt: m.detail.updatedAt,
-            snippet: m.detail.content.slice(0, 220),
-          }));
-          if (finalItems.length === 0) {
-            return {
-              text: `No matching memories found for "${query}".`,
-              structuredContent: { items: [] },
-            };
-          }
-        }
+        // Pure search exposure does NOT increment `useCount` or refresh `lastUsedAt` (only `memory_read` counts as real usage).
+        // This prevents noisy keyword matches from self-reinforcing their retention score.
         assertNotAborted(signal);
 
-        const lines = finalItems.map(
+        const lines = items.map(
           (item, idx) =>
             `${idx + 1}. [${item.id}] (${item.scope} · ${item.category}) ${item.title}\n   ${item.snippet}`,
         );
         return {
           text: lines.join("\n"),
-          structuredContent: { items: finalItems },
+          structuredContent: { items },
         };
       } catch (err) {
         return {
@@ -948,6 +901,24 @@ export function createMemoryAgentTools(
             },
           );
         });
+        if (deletedCount === 0 && query) {
+          const fallbackMatches = service.search(query, outerCtx, { limit: 5 });
+          if (fallbackMatches.length > 0) {
+            const candidates = fallbackMatches.map((m) => ({
+              id: m.detail.id,
+              title: m.detail.title,
+              scope: describeMemoryScope(m.detail.scope),
+            }));
+            const candidateText = candidates
+              .map((c) => `- [${c.id}] (${c.scope}) ${c.title}`)
+              .join("\n");
+            return {
+              text: `No exact phrase match deleted for "${query}". Pass explicit \`ids\` to delete any of these fuzzy candidates:\n${candidateText}`,
+              structuredContent: { deletedCount: 0, candidates },
+            };
+          }
+        }
+
         return {
           text:
             deletedCount > 0

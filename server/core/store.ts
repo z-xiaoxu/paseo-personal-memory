@@ -1026,7 +1026,9 @@ export class MemoryStore {
             sourceAgentIds: [parsed.sourceAgentId.trim()],
             createdAt: ts,
             updatedAt: ts,
+            contentUpdatedAt: ts,
             lastAccessedAt: null,
+            lastConfirmedAt: null,
             scope,
             origin: parsed.origin,
             status: "active",
@@ -1086,7 +1088,12 @@ export class MemoryStore {
               this.catalog.settings.encryptAtRest,
             );
           }
+          const contentOrTitleChanged =
+            edit.title !== undefined || edit.content !== undefined || edit.status === "active";
           entry.updatedAt = ts;
+          if (contentOrTitleChanged) {
+            entry.contentUpdatedAt = ts;
+          }
           if (prevWasGlobal || entry.scope.type === "global") {
             this.refreshSummaryIndex();
           }
@@ -1128,9 +1135,24 @@ export class MemoryStore {
           if (!entry) {
             throw new Error(`Memory "${input.feedback.id}" does not exist.`);
           }
-          if (input.feedback.value === "helpful") entry.helpfulCount += 1;
-          if (input.feedback.value === "unhelpful") entry.unhelpfulCount += 1;
+          if (input.feedback.value === "helpful") {
+            entry.helpfulCount += 1;
+            entry.lastConfirmedAt = ts;
+          }
+          if (input.feedback.value === "unhelpful") {
+            entry.unhelpfulCount += 1;
+          }
           entry.status = feedbackToStatus(entry.status, input.feedback.value);
+          // Accelerate eviction of repeatedly unhelpful automatic memories without touching explicit user memories
+          if (
+            input.feedback.value === "unhelpful" &&
+            entry.origin === "automatic" &&
+            entry.status === "active" &&
+            entry.unhelpfulCount >= 2 &&
+            entry.helpfulCount === 0
+          ) {
+            entry.status = "disputed";
+          }
           entry.updatedAt = ts;
           if (entry.scope.type === "global") this.refreshSummaryIndex();
         }
@@ -1182,7 +1204,7 @@ export class MemoryStore {
         const scope = normalizeMemoryScope(input.scope);
         const origin: MemoryOrigin = input.origin ?? "automatic";
 
-        const existingIndex = this.findExistingIndex(input, title, scope);
+        const existingIndex = this.findExistingIndex(input, title, content, scope);
         if (existingIndex >= 0) {
           const current = this.catalog.details[existingIndex]!;
           const currentContent = this.readDetailContent(current.id) ?? "";
@@ -1207,11 +1229,14 @@ export class MemoryStore {
               id: newId,
               title,
               category: input.category,
-              keywords: uniqueStrings([...current.keywords, ...input.keywords]),
+              keywords: uniqueStrings([...current.keywords, ...input.keywords]).slice(0, 12),
               confidence: Math.max(current.confidence, input.confidence),
               sourceAgentIds: uniqueStrings([...current.sourceAgentIds, input.sourceAgentId]),
               createdAt: ts,
               updatedAt: ts,
+              contentUpdatedAt: ts,
+              lastAccessedAt: null,
+              lastConfirmedAt: null,
               scope,
               origin,
               status: "active",
@@ -1223,6 +1248,10 @@ export class MemoryStore {
               validFrom: ts,
               validUntil: input.validUntil === undefined ? current.validUntil : input.validUntil,
               supersedes: [current.id],
+              useCount: 0,
+              helpfulCount: 0,
+              unhelpfulCount: 0,
+              lastUsedAt: null,
               sensitive: input.sensitive ?? current.sensitive,
               encrypted: this.catalog.settings.encryptAtRest,
               syncOrigin: { hostId: this.catalog.hostId, memoryId: newId },
@@ -1236,16 +1265,68 @@ export class MemoryStore {
             return { detail: this.materializeDetail(revised), changed: true };
           }
 
+          // Idempotent duplicate save when normalized content is identical:
+          // merge lightweight metadata without rotating content files or extending recency/TTL!
+          if (!contentChanged) {
+            const nextKeywords = uniqueStrings([...current.keywords, ...input.keywords]).slice(0, 12);
+            const nextSourceAgents = uniqueStrings([...current.sourceAgentIds, input.sourceAgentId]);
+            const nextSourceRefs = input.sourceRef
+              ? uniqueSourceRefs([...current.sourceRefs, MemorySourceRefSchema.parse(input.sourceRef)])
+              : current.sourceRefs;
+            const nextOrigin: MemoryOrigin =
+              current.origin === "explicit" || origin === "explicit" ? "explicit" : "automatic";
+            const nextConfidence = Math.max(current.confidence, input.confidence);
+            const nextImportance =
+              input.importance !== undefined
+                ? Math.max(current.importance, input.importance)
+                : current.importance;
+            const nextValidUntil =
+              input.validUntil !== undefined ? input.validUntil : current.validUntil;
+            const nextSensitive =
+              input.sensitive !== undefined ? current.sensitive || input.sensitive : current.sensitive;
+
+            const metadataChanged =
+              nextKeywords.length !== current.keywords.length ||
+              nextSourceAgents.length !== current.sourceAgentIds.length ||
+              nextSourceRefs.length !== current.sourceRefs.length ||
+              nextOrigin !== current.origin ||
+              nextConfidence !== current.confidence ||
+              nextImportance !== current.importance ||
+              nextValidUntil !== current.validUntil ||
+              nextSensitive !== current.sensitive;
+
+            if (!metadataChanged) {
+              return { detail: this.materializeDetail(current), changed: false };
+            }
+
+            current.keywords = nextKeywords;
+            current.sourceAgentIds = nextSourceAgents;
+            current.sourceRefs = nextSourceRefs;
+            current.origin = nextOrigin;
+            current.confidence = nextConfidence;
+            current.importance = nextImportance;
+            current.validUntil = nextValidUntil;
+            current.sensitive = nextSensitive;
+            // Preserve `contentUpdatedAt` so duplicate saves never reset TTL/recency
+            if (!current.contentUpdatedAt) {
+              current.contentUpdatedAt = current.createdAt;
+            }
+            current.updatedAt = ts;
+            this.saveCatalog();
+            return { detail: this.materializeDetail(current), changed: true };
+          }
+
           const prevWasGlobal = current.scope.type === "global";
           current.title = title;
           current.category = input.category;
-          current.keywords = uniqueStrings([...current.keywords, ...input.keywords]);
+          current.keywords = uniqueStrings([...current.keywords, ...input.keywords]).slice(0, 12);
           current.confidence = Math.max(current.confidence, input.confidence);
           current.sourceAgentIds = uniqueStrings([
             ...current.sourceAgentIds,
             input.sourceAgentId,
           ]);
           current.updatedAt = ts;
+          current.contentUpdatedAt = ts;
           current.scope = scope;
           current.origin = origin;
           current.status = "active";
@@ -1275,12 +1356,14 @@ export class MemoryStore {
           id,
           title,
           category: input.category,
-          keywords: uniqueStrings(input.keywords),
+          keywords: uniqueStrings(input.keywords).slice(0, 12),
           confidence: input.confidence,
           sourceAgentIds: [input.sourceAgentId],
           createdAt: ts,
           updatedAt: ts,
+          contentUpdatedAt: ts,
           lastAccessedAt: null,
+          lastConfirmedAt: null,
           scope,
           origin,
           status: "active",
@@ -2130,13 +2213,57 @@ export class MemoryStore {
         }
       }
       if (retentionDays > 0 && entry.origin === "automatic") {
+        const effectiveRetentionDays =
+          entry.scope.type === "workspace"
+            ? Math.min(retentionDays, Math.max(7, Math.floor(retentionDays / 6)))
+            : retentionDays;
         const lastActiveMs = memoryLastActiveMs(entry);
-        if (lastActiveMs > 0 && nowMs - lastActiveMs >= retentionDays * 86_400_000) {
+        if (lastActiveMs > 0 && nowMs - lastActiveMs >= effectiveRetentionDays * 86_400_000) {
           entry.status = "expired";
           entry.updatedAt = ts;
           expiredCount += 1;
           if (entry.scope.type === "global") touchedGlobal = true;
         }
+      }
+    }
+
+    // 1.5. Deterministic exact-content deduplication within the same scope (keeps highest-value entry, supersedes duplicates)
+    const activeByScopeDigest = new Map<string, MemoryCatalogDetail[]>();
+    for (const entry of this.catalog.details) {
+      if (entry.status !== "active") continue;
+      const body = this.readDetailContent(entry.id);
+      if (body === null) continue;
+      const normalizedBody = normalizeContent(body);
+      if (!normalizedBody) continue;
+      const digest = createHash("sha256").update(normalizedBody, "utf8").digest("hex");
+      const key = `${memoryScopeKey(entry.scope)}::${entry.validUntil ?? ""}::${digest}`;
+      const bucket = activeByScopeDigest.get(key);
+      if (bucket) {
+        bucket.push(entry);
+      } else {
+        activeByScopeDigest.set(key, [entry]);
+      }
+    }
+    for (const bucket of activeByScopeDigest.values()) {
+      if (bucket.length < 2) continue;
+      bucket.sort((a, b) => {
+        const scoreDiff =
+          computeMemoryRetentionScore(b, nowMs) - computeMemoryRetentionScore(a, nowMs);
+        if (scoreDiff !== 0) return scoreDiff;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+      const keeper = bucket[0]!;
+      for (let i = 1; i < bucket.length; i += 1) {
+        const dup = bucket[i]!;
+        dup.status = "superseded";
+        dup.updatedAt = ts;
+        keeper.keywords = uniqueStrings([...keeper.keywords, ...dup.keywords]).slice(0, 12);
+        keeper.sourceAgentIds = uniqueStrings([...keeper.sourceAgentIds, ...dup.sourceAgentIds]);
+        keeper.useCount += dup.useCount;
+        keeper.helpfulCount += dup.helpfulCount;
+        keeper.unhelpfulCount += dup.unhelpfulCount;
+        if (dup.origin === "explicit") keeper.origin = "explicit";
+        if (dup.scope.type === "global") touchedGlobal = true;
       }
     }
 
@@ -2248,6 +2375,7 @@ export class MemoryStore {
   private findExistingIndex(
     input: ExtractedMemoryInput,
     title: string,
+    content: string,
     scope: MemoryScope,
   ): number {
     const targetKey = memoryScopeKey(scope);
@@ -2260,6 +2388,26 @@ export class MemoryStore {
       );
       if (idx >= 0) return idx;
     }
+
+    const normalizedIncoming = normalizeContent(content);
+    const incomingDigest = normalizedIncoming
+      ? createHash("sha256").update(normalizedIncoming, "utf8").digest("hex")
+      : "";
+    if (incomingDigest) {
+      const sameContentIdx = this.catalog.details.findIndex((entry) => {
+        if (effectiveMemoryStatus(entry) !== "active") return false;
+        if (memoryScopeKey(entry.scope) !== targetKey) return false;
+        const existingBody = this.readDetailContent(entry.id);
+        if (existingBody === null) return false;
+        const existingNorm = normalizeContent(existingBody);
+        if (!existingNorm) return false;
+        return (
+          createHash("sha256").update(existingNorm, "utf8").digest("hex") === incomingDigest
+        );
+      });
+      if (sameContentIdx >= 0) return sameContentIdx;
+    }
+
     return this.catalog.details.findIndex(
       (entry) =>
         effectiveMemoryStatus(entry) === "active" &&

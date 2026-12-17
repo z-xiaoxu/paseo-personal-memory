@@ -1728,9 +1728,9 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     const rRes = await readTool.execute({ id: topSearchedId }, onToolCtx);
     expect(rRes.isError).toBeUndefined();
 
-    // Writable `on` mode increments useCount on both `memory_search` and `memory_read` and sets lastUsedAt!
+    // Search exposure MUST NOT increment useCount; only real `memory_read` increments useCount and sets lastUsedAt!
     const refreshedEntry = store.getCatalogEntry(topSearchedId)!;
-    expect(refreshedEntry.useCount).toBe(2);
+    expect(refreshedEntry.useCount).toBe(1);
     expect(refreshedEntry.lastUsedAt).not.toBeNull();
 
     // Create a stale orphan index file >8 days old and verify `lru-gc` schedule prunes it
@@ -1836,6 +1836,7 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     resolver.rememberFromHost("ws-race", "prj_race");
     const tools = createMemoryAgentTools(service, resolver);
     const searchTool = tools.find((t) => t.name === "memory_search")!;
+    const readTool = tools.find((t) => t.name === "memory_read")!;
 
     service.update({
       createDetail: {
@@ -2017,8 +2018,8 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     });
     const offBlockerTask = service.enqueueWrite(() => offBlockerGate);
 
-    const offSearchPromise = searchTool.execute(
-      { query: "并发 只读" },
+    const offReadPromise = readTool.execute(
+      { id: targetId },
       {
         agent: {
           id: "agent-switch-off",
@@ -2038,8 +2039,8 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     liveOffSwitchMode = "off";
     releaseOffBlocker();
     await offBlockerTask;
-    const offSearchOut = await offSearchPromise;
-    expect(offSearchOut.isError).toBe(true);
+    const offReadOut = await offReadPromise;
+    expect(offReadOut.isError).toBe(true);
 
     // 6. Timer trigger skips paused schedules, excludes personal sensitive notes under `manual-only`, and lazily skips workspaces archived mid-run!
     service.update({ settings: { sensitiveMemoryPolicy: "manual-only" } });
@@ -2332,5 +2333,134 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     expect(byId.get(helpfulNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
     expect(byId.get(decisionNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
     expect(byId.get(highImpNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
+  });
+
+  it("deduplicates memory_save as automatic, prevents unhelpful recency boost, guards fuzzy forget, and preserves memories when archiving while globally disabled", async () => {
+    const dir = createTempHome("pmem-recall-evict-");
+    const store = new MemoryStore({ homeDir: dir });
+    const service = new MemoryService({ store });
+    const resolver = new WorkspaceProjectResolver();
+    resolver.rememberFromHost("ws-q", "prj_q");
+    const tools = createMemoryAgentTools(service, resolver);
+    const saveTool = tools.find((t) => t.name === "memory_save")!;
+    const forgetTool = tools.find((t) => t.name === "memory_forget")!;
+    const ctx = {
+      agentId: "agent-q",
+      projectId: "prj_q",
+      workspaceId: "ws-q",
+      isSubagent: false,
+    };
+
+    // 1. memory_save defaults to automatic and deduplicates identical content idempotently
+    const first = service.saveAgentMemory(ctx, {
+      title: "测试工具",
+      content: "本项目使用 vitest 运行单测",
+      category: "project",
+      keywords: ["vitest"],
+      scope: { type: "project", id: "prj_q" },
+      importance: 0.7,
+    });
+    const second = service.saveAgentMemory(ctx, {
+      title: "单测框架别名",
+      content: "本项目使用 vitest 运行单测",
+      category: "project",
+      keywords: ["vitest"],
+      scope: { type: "project", id: "prj_q" },
+      importance: 0.7,
+    });
+    expect(first.origin).toBe("automatic");
+    expect(second.id).toBe(first.id);
+    expect(store.getState().statusCounts.active).toBe(1);
+
+    // 2. Repeated unhelpful feedback on automatic memory transitions it to disputed (accelerated eviction)
+    service.submitAgentFeedback(ctx, first.id, "unhelpful");
+    expect(store.getCatalogEntry(first.id)?.status).toBe("active");
+    service.submitAgentFeedback(ctx, first.id, "unhelpful");
+    expect(store.getCatalogEntry(first.id)?.status).toBe("disputed");
+
+    // 3. memory_forget(query) only deletes exact phrase matches and refuses fuzzy collateral deletion
+    const refundTimeout = service.saveAgentMemory(ctx, {
+      title: "退款超时",
+      content: "退款接口超时阈值 5s",
+      category: "fact",
+      keywords: ["退款超时"],
+      scope: { type: "project", id: "prj_q" },
+      importance: 0.7,
+    });
+    const loginTimeout = service.saveAgentMemory(ctx, {
+      title: "登录超时",
+      content: "登录态 30 分钟超时",
+      category: "fact",
+      keywords: ["登录超时"],
+      scope: { type: "project", id: "prj_q" },
+      importance: 0.7,
+    });
+    const refundRecon = service.saveAgentMemory(ctx, {
+      title: "退款对账",
+      content: "每日 T+1 退款对账",
+      category: "fact",
+      keywords: ["退款对账"],
+      scope: { type: "project", id: "prj_q" },
+      importance: 0.7,
+    });
+    const toolCtx = {
+      agent: {
+        id: "agent-q",
+        workspaceId: "ws-q",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/tmp/demo",
+        title: "main",
+        background: false,
+        metadata: { "personal-memory.mode": "on" },
+      },
+      paseo: {} as never,
+      signal: new AbortController().signal,
+    };
+
+    const forgetRes = await forgetTool.execute({ query: "退款超时" }, toolCtx);
+    expect((forgetRes.structuredContent as { deletedCount: number }).deletedCount).toBe(1);
+    expect(store.getCatalogEntry(refundTimeout.id)).toBeNull();
+    expect(store.getCatalogEntry(loginTimeout.id)).not.toBeNull();
+    expect(store.getCatalogEntry(refundRecon.id)).not.toBeNull();
+
+    // Fuzzy-only query deletes 0 and surfaces candidates instead
+    const fuzzyForgetRes = await forgetTool.execute({ query: "退款 登录" }, toolCtx);
+    expect((fuzzyForgetRes.structuredContent as { deletedCount: number }).deletedCount).toBe(0);
+    expect(store.getCatalogEntry(loginTimeout.id)).not.toBeNull();
+    expect(store.getCatalogEntry(refundRecon.id)).not.toBeNull();
+
+    // 4. Archiving a workspace while global memory is disabled MUST NOT expire existing workspace memories
+    const wsSaved = await saveTool.execute(
+      {
+        title: "关键架构决策",
+        content: "统一使用事件总线解耦",
+        category: "decision",
+        scope: "workspace",
+        importance: 0.9,
+      },
+      toolCtx,
+    );
+    expect(wsSaved.isError).toBeUndefined();
+    const wsMemId = (wsSaved.structuredContent as { id: string }).id;
+
+    service.update({ settings: { enabled: false } });
+    const hookMap = new Map<string, (payload: unknown, ctx: unknown) => Promise<void>>();
+    registerMemoryHooks({
+      server: {
+        addHook(name: string, handler: (payload: unknown, ctx: unknown) => Promise<void>) {
+          hookMap.set(name, handler);
+          return () => {};
+        },
+      } as never,
+      service,
+      projectResolver: resolver,
+      getSettings: () => ({ promoteWorkspaceOnArchive: true, showTimelineNotices: false, schedules: [] }),
+    });
+    await hookMap.get("workspace.archive.after")!(
+      { workspace: { id: "ws-q", projectId: "prj_q" } },
+      { paseo: {} as never, signal: new AbortController().signal },
+    );
+    expect(store.getCatalogEntry(wsMemId)?.status).toBe("active");
   });
 });

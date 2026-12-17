@@ -3,7 +3,13 @@ import { evaluateMemoryExtractionCandidate } from "../server/core/extraction-pol
 import { DEFAULT_MEMORY_SETTINGS, normalizeMemoryScope } from "../server/core/model";
 import { isExplicitMemoryRequest, parseMemoryCommand } from "../server/core/policy";
 import { memoryIdToFileStem } from "../server/core/private-files";
-import { retrieveRelevantMemoryMatches } from "../server/core/retrieval";
+import {
+  buildRelevantSnippet,
+  matchMemoriesForForget,
+  retrieveRelevantMemoryMatches,
+} from "../server/core/retrieval";
+import { computeMemoryRetentionScore } from "../server/core/model";
+import { buildMemoryTotalDocument } from "../server/core/total-document";
 import {
   isSafeMemoryContent,
   parseLocalLoopbackEndpoint,
@@ -19,14 +25,16 @@ function makeDetail(partial: Partial<MemoryDetail>): MemoryDetail {
     title: partial.title ?? "测试记忆",
     category: partial.category ?? "project",
     keywords: partial.keywords ?? [],
-    path: "/tmp/m1.md",
+    path: partial.path ?? "/tmp/m1.md",
     charCount: (partial.content ?? "").length,
     content: partial.content ?? "",
     confidence: 0.9,
     sourceAgentIds: ["test"],
-    createdAt: now,
+    createdAt: partial.createdAt ?? now,
     updatedAt: partial.updatedAt ?? now,
-    lastAccessedAt: null,
+    contentUpdatedAt: partial.contentUpdatedAt,
+    lastAccessedAt: partial.lastAccessedAt ?? null,
+    lastConfirmedAt: partial.lastConfirmedAt ?? null,
     scope: partial.scope ?? { type: "global" },
     origin: partial.origin ?? "automatic",
     status: partial.status ?? "active",
@@ -173,5 +181,110 @@ describe("Safety, Loopback Validation, Policy, and Lexical Retrieval (pure in-me
       scopes: [],
     });
     expect(emptyMatches).toEqual([]);
+  });
+
+  it("matches CJK-Latin boundaries, camelCase/snake_case, C++, single CJK chars, prefers full query coverage, and never boosts unhelpful memories", () => {
+    const now = Date.parse("2026-12-17T00:00:00.000Z");
+    const oldTs = new Date(now - 89 * 86_400_000).toISOString();
+    const recentTs = new Date(now - 1 * 86_400_000).toISOString();
+
+    const techDetails = [
+      makeDetail({ id: "redis-zh", title: "Redis缓存", content: "缓存层配置说明" }),
+      makeDetail({ id: "camel", title: "getUserById", content: "用户信息查询函数" }),
+      makeDetail({ id: "cpp", title: "C++", content: "底层编解码模块" }),
+      makeDetail({ id: "lock", title: "全局锁", content: "文件锁保护并发写" }),
+    ];
+
+    expect(retrieveRelevantMemoryMatches("Redis", techDetails, { limit: 3, now }).map((m) => m.detail.id)).toContain("redis-zh");
+    expect(retrieveRelevantMemoryMatches("get_user_by_id", techDetails, { limit: 3, now }).map((m) => m.detail.id)).toContain("camel");
+    expect(retrieveRelevantMemoryMatches("C++", techDetails, { limit: 3, now }).map((m) => m.detail.id)).toContain("cpp");
+    expect(retrieveRelevantMemoryMatches("锁", techDetails, { limit: 3, now }).map((m) => m.detail.id)).toContain("lock");
+
+    // Generic title ("项目概览") MUST NOT outrank precise multi-term body match ("Redis" + "端口")
+    const coverageDetails = [
+      makeDetail({ id: "generic", title: "项目概览", content: "这是一个普通项目介绍文档。" }),
+      makeDetail({ id: "precise", title: "运维手册", content: "线上 Redis 默认监听端口为 6379。" }),
+    ];
+    const covMatches = retrieveRelevantMemoryMatches("项目 Redis 端口", coverageDetails, {
+      limit: 2,
+      now,
+    });
+    expect(covMatches[0]!.detail.id).toBe("precise");
+
+    // Unhelpful feedback updating `updatedAt` MUST NOT raise retention score or retrieval score
+    const beforeUnhelpful = makeDetail({
+      id: "stale",
+      title: "过时部署步骤",
+      content: "旧版手工发布命令",
+      origin: "automatic",
+      createdAt: oldTs,
+      updatedAt: oldTs,
+      contentUpdatedAt: oldTs,
+      importance: 0.7,
+    });
+    const afterUnhelpful = makeDetail({
+      ...beforeUnhelpful,
+      updatedAt: recentTs,
+      unhelpfulCount: 1,
+    });
+    expect(computeMemoryRetentionScore(afterUnhelpful, now)).toBeLessThan(
+      computeMemoryRetentionScore(beforeUnhelpful, now),
+    );
+    const scoreBefore = retrieveRelevantMemoryMatches("部署步骤", [beforeUnhelpful], { limit: 1, now })[0]!.score;
+    const scoreAfter = retrieveRelevantMemoryMatches("部署步骤", [afterUnhelpful], { limit: 1, now })[0]!.score;
+    expect(scoreAfter).toBeLessThan(scoreBefore);
+
+    // Core old decision retains higher LRU score than brand-new unconfirmed workspace note
+    const coreDecision = makeDetail({
+      id: "core-decision",
+      title: "核心架构决策",
+      content: "使用零依赖静态协议",
+      origin: "explicit",
+      importance: 1,
+      helpfulCount: 1,
+      createdAt: new Date(now - 180 * 86_400_000).toISOString(),
+      updatedAt: new Date(now - 180 * 86_400_000).toISOString(),
+      contentUpdatedAt: new Date(now - 180 * 86_400_000).toISOString(),
+    });
+    const tempWorkspaceNote = makeDetail({
+      id: "temp-ws",
+      title: "临时排查笔记",
+      content: "记录当前调试参数",
+      origin: "automatic",
+      scope: { type: "workspace", id: "ws-tmp" },
+      importance: 0.5,
+      createdAt: recentTs,
+      updatedAt: recentTs,
+      contentUpdatedAt: recentTs,
+    });
+    expect(computeMemoryRetentionScore(coreDecision, now)).toBeGreaterThan(
+      computeMemoryRetentionScore(tempWorkspaceNote, now),
+    );
+
+    // Snippet centers around the matching keyword when match appears deep in content
+    const longBody = `${"前文背景说明。".repeat(45)}关键配置项为 REDIS_PORT=6379。${"补充说明。".repeat(20)}`;
+    const snippet = buildRelevantSnippet(longBody, "REDIS_PORT", 120);
+    expect(snippet).toContain("REDIS_PORT=6379");
+
+    // Strict forget matcher excludes partial single-token overlap
+    const forgetCandidates = [
+      makeDetail({ id: "a", title: "退款超时", content: "退款 5s 超时" }),
+      makeDetail({ id: "b", title: "登录超时", content: "登录 30m 超时" }),
+      makeDetail({ id: "c", title: "退款对账", content: "每日对账" }),
+    ];
+    expect(matchMemoriesForForget("退款超时", forgetCandidates).map((d) => d.id)).toEqual(["a"]);
+
+    // Total index document caps rendered entries to prevent unbounded growth
+    const many = Array.from({ length: 55 }, (_, i) =>
+      makeDetail({ id: `m-${i}`, title: `条目 ${i}`, path: `/tmp/pmem/details/m-${i}.md` }),
+    );
+    const totalDoc = buildMemoryTotalDocument({
+      totalDocumentPath: "/tmp/pmem/agent-indexes/a--1.md",
+      memoryRoot: "/tmp/pmem",
+      enabled: true,
+      scopes: [{ type: "global" }],
+      details: many,
+    });
+    expect(totalDoc).toContain("Showing top 40 highest-value active memories; 15 more active entries are omitted");
   });
 });
