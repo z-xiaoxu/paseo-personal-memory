@@ -193,6 +193,16 @@ export function MemoryCard({
               label={detail.origin === "explicit" ? t("origin.explicit") : t("origin.automatic")}
               theme={theme}
             />
+            {detail.appliesToHostId ? (
+              <Badge
+                label={t("card.appliesToHost", { host: detail.appliesToHostId })}
+                tone="accent"
+                theme={theme}
+              />
+            ) : null}
+            {detail.hostOnly ? (
+              <Badge label={t("card.hostOnly")} tone="warning" theme={theme} />
+            ) : null}
             {detail.status !== "active" ? (
               <Badge label={t(`status.${detail.status}`)} tone={statusTone} theme={theme} />
             ) : null}
@@ -286,6 +296,8 @@ export interface MemoryEditorValue {
   category: MemoryCategory;
   keywords: string[];
   scope: MemoryScope;
+  hostOnly?: boolean;
+  appliesToHostId?: string | null;
 }
 
 function ProjectOptionButton({
@@ -340,6 +352,7 @@ export function MemoryEditorModal({
   initial,
   defaultScope,
   hostId,
+  memoryHostId,
   availableProjectId,
   availableWorkspaceId,
   theme,
@@ -351,6 +364,7 @@ export function MemoryEditorModal({
   initial: MemoryDetail | null;
   defaultScope: MemoryScope;
   hostId: string;
+  memoryHostId?: string;
   availableProjectId?: string | null;
   availableWorkspaceId?: string | null;
   theme: PluginTheme;
@@ -375,6 +389,8 @@ export function MemoryEditorModal({
   const [keywordsText, setKeywordsText] = useState("");
   const [scopeType, setScopeType] = useState<MemoryScopeType>(defaultScope.type);
   const [scopeId, setScopeId] = useState(defaultScope.id ?? "");
+  const [hostOnly, setHostOnly] = useState(false);
+  const [appliesToHostId, setAppliesToHostId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -385,6 +401,8 @@ export function MemoryEditorModal({
       setKeywordsText(initial.keywords.join(", "));
       setScopeType(initial.scope.type);
       setScopeId(initial.scope.id ?? "");
+      setHostOnly(Boolean(initial.hostOnly));
+      setAppliesToHostId(initial.appliesToHostId ?? null);
     } else {
       setTitle("");
       setContent("");
@@ -392,6 +410,8 @@ export function MemoryEditorModal({
       setKeywordsText("");
       setScopeType(defaultScope.type);
       setScopeId(defaultScope.id ?? "");
+      setHostOnly(false);
+      setAppliesToHostId(null);
     }
   }, [open, initial, defaultScope.type, defaultScope.id]);
 
@@ -481,6 +501,9 @@ export function MemoryEditorModal({
       category,
       keywords,
       scope: resolvedScope,
+      hostOnly: resolvedScope.type === "workspace" ? initial?.hostOnly : hostOnly,
+      appliesToHostId:
+        resolvedScope.type === "workspace" ? (initial?.appliesToHostId ?? null) : appliesToHostId,
     });
   };
 
@@ -596,6 +619,57 @@ export function MemoryEditorModal({
               </View>
             ) : null}
           </View>
+
+          {scopeType !== "workspace" ? (
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                {t("editor.hostModeLabel")}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <ActionButton
+                  label={t("editor.hostModeAll")}
+                  tone={!hostOnly && !appliesToHostId ? "primary" : "default"}
+                  theme={theme}
+                  onPress={() => {
+                    setHostOnly(false);
+                    setAppliesToHostId(null);
+                  }}
+                />
+                {memoryHostId ? (
+                  <ActionButton
+                    label={t("editor.hostModeThis")}
+                    tone={!hostOnly && appliesToHostId === memoryHostId ? "primary" : "default"}
+                    theme={theme}
+                    onPress={() => {
+                      setHostOnly(false);
+                      setAppliesToHostId(memoryHostId);
+                    }}
+                  />
+                ) : null}
+                {appliesToHostId && appliesToHostId !== memoryHostId && !hostOnly ? (
+                  <ActionButton
+                    label={t("editor.hostModeOther", { host: appliesToHostId })}
+                    tone="primary"
+                    theme={theme}
+                    onPress={() => {
+                      setHostOnly(false);
+                    }}
+                  />
+                ) : null}
+                <ActionButton
+                  label={t("editor.hostModeLocal")}
+                  tone={hostOnly ? "primary" : "default"}
+                  theme={theme}
+                  onPress={() => {
+                    setHostOnly(true);
+                    if (memoryHostId && !appliesToHostId) {
+                      setAppliesToHostId(memoryHostId);
+                    }
+                  }}
+                />
+              </View>
+            </View>
+          ) : null}
 
           <View style={{ gap: 6 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>

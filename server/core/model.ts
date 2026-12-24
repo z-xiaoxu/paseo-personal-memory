@@ -142,7 +142,7 @@ export function computeMemoryRetentionScore(
 
   const importanceScore = Math.max(0, Math.min(1, detail.importance ?? 0.5));
   const feedbackScore = memoryFeedbackWeight(detail);
-  const originBonus = detail.origin === "explicit" ? 0.15 : 0;
+  const originBonus = detail.origin === "explicit" ? 0.05 : 0;
   const unconfirmedWorkspacePenalty =
     detail.scope?.type === "workspace" && (detail.helpfulCount ?? 0) === 0 ? -0.1 : 0;
 

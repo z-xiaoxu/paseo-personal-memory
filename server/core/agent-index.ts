@@ -102,7 +102,7 @@ export class MemoryAgentIndex {
    */
   pruneStaleIndexes(
     activeKeepPaths: ReadonlySet<string>,
-    maxAgeMs = 7 * 86_400_000,
+    maxAgeMs = 2 * 86_400_000,
     nowMs = Date.now(),
   ): number {
     const keepLower = new Set(Array.from(activeKeepPaths, (p) => p.toLowerCase()));
@@ -132,6 +132,7 @@ export class MemoryAgentIndex {
     options?: {
       projectId?: string;
       workspaceId?: string;
+      currentHostId?: string;
       encryptedAtRest?: boolean;
       readOnly?: boolean;
       isSubagent?: boolean;
@@ -183,6 +184,7 @@ export class MemoryAgentIndex {
       fresh.enabled && fresh.scopes.some((scope) => scope.type === "global");
     const content = buildMemoryTotalDocument({
       agentId: input.agentId,
+      currentHostId: fresh.state.hostId,
       totalDocumentPath: indexPath,
       memoryRoot: this.canonicalRoot,
       enabled: fresh.enabled,
@@ -190,6 +192,7 @@ export class MemoryAgentIndex {
       scopes: fresh.scopes,
       summaryPath: includeSummary ? fresh.state.summaryPath : undefined,
       details: visibleDetails,
+      maxChars: fresh.state.settings.maxInjectedChars,
     });
     writePrivateFileAtomicSync(indexPath, content, this.canonicalRoot);
     return indexPath;

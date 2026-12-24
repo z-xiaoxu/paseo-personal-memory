@@ -126,11 +126,15 @@ export function registerMemoryRpcs(options: {
     return service.getState();
   });
 
-  server.handle(updateStoreSettingsRpc, async (patch) =>
-    service.enqueueWrite(() =>
+  server.handle(updateStoreSettingsRpc, async (patch) => {
+    const nextState = await service.enqueueWrite(() =>
       service.store.runWithLockAsync(() => service.update({ settings: patch })),
-    ),
-  );
+    );
+    if (patch.enabled === true && scheduler && options.getSettings) {
+      scheduler.syncSchedules(options.getSettings().schedules);
+    }
+    return nextState;
+  });
 
   server.handle(getWorkspaceMemoriesRpc, async ({ workspaceId }, { paseo }) => {
     const state = service.getState();

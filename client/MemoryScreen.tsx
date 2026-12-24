@@ -114,6 +114,8 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
           category: value.category,
           keywords: value.keywords,
           scope: value.scope,
+          hostOnly: value.hostOnly,
+          appliesToHostId: value.appliesToHostId,
         });
       } else {
         await createMemory({
@@ -122,6 +124,8 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
           category: value.category,
           keywords: value.keywords,
           scope: value.scope,
+          hostOnly: value.hostOnly,
+          ...(value.appliesToHostId ? { appliesToHostId: value.appliesToHostId } : {}),
           origin: "explicit",
           sourceAgentId: "user-ui",
         });
@@ -475,6 +479,7 @@ export function MemoryScreen({ theme, layout, host }: PluginScreenProps) {
         initial={editingDetail}
         defaultScope={{ type: "global" }}
         hostId={host.id}
+        memoryHostId={stateQuery.data?.hostId}
         theme={theme}
         submitting={saveMutation.isPending}
         onSubmit={(value) => saveMutation.mutate(value)}

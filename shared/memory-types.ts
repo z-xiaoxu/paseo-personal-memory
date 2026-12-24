@@ -163,6 +163,8 @@ export const MemoryDetailSchema = z.object({
   unhelpfulCount: z.number().int().nonnegative(),
   lastUsedAt: z.string().nullable(),
   sensitive: z.boolean(),
+  hostOnly: z.boolean().optional(),
+  appliesToHostId: z.string().trim().min(1).optional(),
   encrypted: z.boolean(),
   syncOrigin: MemorySyncOriginSchema.optional(),
   syncVersion: MemorySyncVersionSchema.optional(),
@@ -238,6 +240,8 @@ export const MemoryCreateDetailInputSchema = z.object({
   importance: z.number().min(0).max(1).default(0.7),
   validUntil: z.string().nullable().default(null),
   sensitive: z.boolean().default(false),
+  hostOnly: z.boolean().optional(),
+  appliesToHostId: z.string().trim().min(1).optional(),
   sourceAgentId: NonEmptyTrimmedString.default("manual"),
 });
 export type MemoryCreateDetailInput = z.input<typeof MemoryCreateDetailInputSchema>;
@@ -253,6 +257,8 @@ export const MemoryEditDetailInputSchema = z.object({
   importance: z.number().min(0).max(1).optional(),
   validUntil: z.string().nullable().optional(),
   sensitive: z.boolean().optional(),
+  hostOnly: z.boolean().optional(),
+  appliesToHostId: z.string().trim().min(1).nullable().optional(),
 });
 export type MemoryEditDetailInput = z.infer<typeof MemoryEditDetailInputSchema>;
 
@@ -287,6 +293,8 @@ export const ExtractedMemoryItemSchema = z.object({
   scopeType: MemoryScopeTypeSchema.optional(),
   validUntil: z.string().nullable().optional(),
   sensitive: z.boolean().optional(),
+  hostOnly: z.boolean().optional(),
+  appliesToHostId: z.string().trim().min(1).optional(),
 });
 export type ExtractedMemoryItem = z.infer<typeof ExtractedMemoryItemSchema>;
 

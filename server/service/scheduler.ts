@@ -6,7 +6,7 @@ import type { MemoryDetail, MemoryScope } from "../../shared/memory-types";
 import type { MemoryScheduleTask } from "../../shared/settings";
 import { effectiveMemoryStatus, memoryScopeKey, normalizeMemoryScope } from "../core/model";
 import { describeMemoryScope, resolveScopePolicies } from "../core/policy";
-import { isDetailShareableAcrossHosts } from "../core/sync-merge";
+import { isDetailSafeForBackgroundProcessing } from "../core/sync-merge";
 import type { ExpectedCompactionSourceVersion } from "../core/store";
 import {
   resolvePaseoProviderSlashModel,
@@ -33,6 +33,8 @@ export class MemoryScheduleRunner {
     { controller: AbortController; trigger: "timer" | "manual" }
   >();
   private readonly scopeBatchCursors = new Map<string, number>();
+  private readonly pendingNextDueWrites = new Map<string, string | null>();
+  private syncSeq = 0;
   private stopped = false;
   private readonly skipScopes?: (paseo?: PaseoApi) => Promise<ReadonlySet<string>>;
 
@@ -96,10 +98,15 @@ export class MemoryScheduleRunner {
     }
 
     let persistedLastRuns: Record<string, string> = {};
+    let persistedNextDue: Record<string, string> = {};
     let fallbackConsolidatedMs = 0;
+    let storeEnabled = true;
     try {
+      const storeState = this.service.getState();
+      storeEnabled = storeState.settings.enabled;
       persistedLastRuns = this.service.store.getScheduleLastRunAt();
-      const lastConsolidatedAt = this.service.getState().lastConsolidatedAt;
+      persistedNextDue = this.service.store.getScheduleNextDueAt();
+      const lastConsolidatedAt = storeState.lastConsolidatedAt;
       if (lastConsolidatedAt) {
         const parsed = new Date(lastConsolidatedAt).getTime();
         if (Number.isFinite(parsed)) fallbackConsolidatedMs = parsed;
@@ -109,6 +116,20 @@ export class MemoryScheduleRunner {
     }
 
     const now = Date.now();
+    this.syncSeq += 1;
+    const capturedSeq = this.syncSeq;
+    if (deduped.length > 0) {
+      for (const persistedId of new Set([
+        ...Object.keys(persistedNextDue),
+        ...this.pendingNextDueWrites.keys(),
+      ])) {
+        const updated = nextById.get(persistedId);
+        if (!updated || !updated.enabled) {
+          this.pendingNextDueWrites.set(persistedId, null);
+        }
+      }
+    }
+
     for (const sched of this.schedules) {
       const prevStatus = this.statuses.get(sched.id);
       const persistedRunIso = persistedLastRuns[sched.id] ?? prevStatus?.lastRunAt ?? null;
@@ -129,28 +150,72 @@ export class MemoryScheduleRunner {
       const intervalMs = Math.max(1, sched.intervalHours) * 3_600_000;
       const prevIntervalMs = this.activeScheduleIntervals.get(sched.id);
       const existingDue = this.nextDueAtMs.get(sched.id);
-
-      // Preserve existing countdown if only name/provider/model changed without altering `intervalHours`!
-      if (existingDue !== undefined && prevIntervalMs === intervalMs) {
-        continue;
-      }
-
-      this.activeScheduleIntervals.set(sched.id, intervalMs);
       const lastRunMs = persistedRunIso
         ? new Date(persistedRunIso).getTime()
         : sched.kind === "lru-gc"
           ? fallbackConsolidatedMs
           : 0;
+      const hasLastRun = Number.isFinite(lastRunMs) && lastRunMs > 0;
 
-      if (Number.isFinite(lastRunMs) && lastRunMs > 0) {
+      // Preserve existing countdown if only name/provider/model changed without altering `intervalHours`
+      // (unless first-run due time still needs to be persisted after store was previously disabled).
+      if (existingDue !== undefined && prevIntervalMs === intervalMs) {
+        if (!hasLastRun && storeEnabled && !persistedNextDue[sched.id]) {
+          this.pendingNextDueWrites.set(sched.id, new Date(existingDue).toISOString());
+        }
+        continue;
+      }
+
+      this.activeScheduleIntervals.set(sched.id, intervalMs);
+
+      if (hasLastRun) {
         const computedDue = lastRunMs + intervalMs;
         this.nextDueAtMs.set(
           sched.id,
           computedDue <= now ? now + STARTUP_OVERDUE_GRACE_MS : computedDue,
         );
+        if (persistedNextDue[sched.id] || this.pendingNextDueWrites.has(sched.id)) {
+          this.pendingNextDueWrites.set(sched.id, null);
+        }
+      } else if (prevIntervalMs !== undefined && prevIntervalMs !== intervalMs) {
+        // Explicit interval edit before first run: recompute from now (supports both shortening and lengthening).
+        const updatedDue = now + intervalMs;
+        this.nextDueAtMs.set(sched.id, updatedDue);
+        this.pendingNextDueWrites.set(sched.id, new Date(updatedDue).toISOString());
       } else {
-        this.nextDueAtMs.set(sched.id, now + intervalMs);
+        const persistedDueMs = persistedNextDue[sched.id]
+          ? new Date(persistedNextDue[sched.id]!).getTime()
+          : NaN;
+        if (Number.isFinite(persistedDueMs) && persistedDueMs > 0) {
+          const clampedDue = Math.min(persistedDueMs, now + intervalMs);
+          this.nextDueAtMs.set(
+            sched.id,
+            clampedDue <= now ? now + STARTUP_OVERDUE_GRACE_MS : clampedDue,
+          );
+          if (clampedDue !== persistedDueMs) {
+            this.pendingNextDueWrites.set(sched.id, new Date(clampedDue).toISOString());
+          }
+        } else {
+          const initialDue = now + intervalMs;
+          this.nextDueAtMs.set(sched.id, initialDue);
+          this.pendingNextDueWrites.set(sched.id, new Date(initialDue).toISOString());
+        }
       }
+    }
+
+    if (storeEnabled && this.pendingNextDueWrites.size > 0) {
+      const snapshotWrites = Object.fromEntries(this.pendingNextDueWrites.entries());
+      void this.service
+        .enqueueWrite(async () => {
+          if (this.stopped || this.syncSeq !== capturedSeq) return;
+          await this.service.store.recordScheduleNextDueAtAsync(snapshotWrites);
+          if (this.syncSeq === capturedSeq && this.service.getState().settings.enabled) {
+            this.pendingNextDueWrites.clear();
+          }
+        })
+        .catch((err) => {
+          console.warn("[personal-memory] Failed to persist schedule next-due state:", err);
+        });
     }
 
     this.rearmWakeTimer();
@@ -221,7 +286,7 @@ export class MemoryScheduleRunner {
     if (effectiveMemoryStatus(detail) !== "active") return false;
     if (detail.validUntil) return false;
     // Neither `"exclude"` nor `"manual-only"` permits sending sensitive personal memories to background compaction!
-    return isDetailShareableAcrossHosts(detail);
+    return isDetailSafeForBackgroundProcessing(detail);
   }
 
   async executeSchedule(
@@ -293,6 +358,7 @@ export class MemoryScheduleRunner {
     try {
       let mergedGroups = 0;
       let supersededCount = 0;
+      let retiredCount = 0;
       let usedModelLabel = "";
       let skippedLongCountTotal = 0;
 
@@ -300,16 +366,27 @@ export class MemoryScheduleRunner {
         const paseo = overridePaseo ?? this.getPaseo();
 
         // Discover candidate distinct scopes enabled by `scopePolicies` without snapshotting stale memory bodies upfront
-        const skipped = await this.skipScopes?.(paseo);
+        const skippedSharedScopes = await this.skipScopes?.(paseo);
+        const currentHostId = initialState.hostId;
+        const isLocallyOwnedHostPartition = (d: MemoryDetail): boolean =>
+          !d.appliesToHostId || d.appliesToHostId === currentHostId;
+        const isPartitionSkippedBySyncLeader = (
+          scKey: string,
+          d: MemoryDetail,
+        ): boolean =>
+          !d.hostOnly && !d.appliesToHostId && Boolean(skippedSharedScopes?.has(scKey));
+
         const rawScopeMap = new Map<string, MemoryScope>();
         for (const d of initialState.details) {
           if (!this.isDetailEligibleForAutoCompaction(d)) continue;
+          if (!isLocallyOwnedHostPartition(d)) continue;
           const normScope = normalizeMemoryScope(d.scope);
-          if (skipped?.has(memoryScopeKey(normScope))) continue;
+          const scKey = memoryScopeKey(normScope);
+          if (isPartitionSkippedBySyncLeader(scKey, d)) continue;
           if (normScope.type === "workspace" && this.service.isWorkspaceArchived(normScope.id)) {
             continue;
           }
-          rawScopeMap.set(memoryScopeKey(normScope), normScope);
+          rawScopeMap.set(scKey, normScope);
         }
 
         const enabledScopes = resolveScopePolicies({
@@ -317,16 +394,26 @@ export class MemoryScheduleRunner {
           policies: initialState.scopePolicies,
         }).scopes;
 
-        // Check whether at least one enabled scope currently has >= 4 compactable items
+        // Check whether at least one enabled scope partition (shared-general, shared-this-host, or host-only) has >= 2 compactable items
         const hasAnyEligibleScope = enabledScopes.some((sc) => {
           const scKey = memoryScopeKey(sc);
-          const count = initialState.details.filter(
-            (d) =>
-              memoryScopeKey(d.scope) === scKey &&
-              this.isDetailEligibleForAutoCompaction(d) &&
-              d.content.length <= 1_600,
-          ).length;
-          return count >= 4;
+          const counts = new Map<string, number>();
+          for (const d of initialState.details) {
+            if (
+              memoryScopeKey(d.scope) !== scKey ||
+              !this.isDetailEligibleForAutoCompaction(d) ||
+              !isLocallyOwnedHostPartition(d) ||
+              isPartitionSkippedBySyncLeader(scKey, d) ||
+              d.content.length > 1_600
+            ) {
+              continue;
+            }
+            const pKey = `${d.hostOnly ? "local" : "shared"}|${d.appliesToHostId ?? ""}`;
+            const next = (counts.get(pKey) ?? 0) + 1;
+            if (next >= 2) return true;
+            counts.set(pKey, next);
+          }
+          return false;
         });
 
         if (hasAnyEligibleScope) {
@@ -378,57 +465,122 @@ export class MemoryScheduleRunner {
                 ? this.service.getWorkspaceArchiveEpoch(candidateScope.id)
                 : undefined;
             const scopeKey = memoryScopeKey(candidateScope);
-            const freshScopeItems = liveState.details.filter(
-              (d) =>
-                memoryScopeKey(d.scope) === scopeKey &&
-                this.isDetailEligibleForAutoCompaction(d),
-            );
-
-            const cursor = this.scopeBatchCursors.get(scopeKey) ?? 0;
-            const selected = selectCompactionBatch(freshScopeItems, cursor);
-            skippedLongCountTotal += selected.skippedLongCount;
-            this.scopeBatchCursors.set(scopeKey, selected.nextOffset);
-
-            if (selected.batch.length < 4) {
-              continue;
-            }
-
-            const expectedVersions = new Map<string, ExpectedCompactionSourceVersion>();
-            for (const item of selected.batch) {
-              expectedVersions.set(item.id, {
-                updatedAt: item.updatedAt,
-                contentDigest: createHash("sha256")
-                  .update(item.content, "utf8")
-                  .digest("hex"),
+            const partitions: Array<{
+              key: string;
+              labelSuffix: string;
+              hostOnly: boolean;
+              appliesToHostId?: string;
+            }> = [];
+            if (!skippedSharedScopes?.has(scopeKey)) {
+              partitions.push({
+                key: `${scopeKey}|shared|all`,
+                labelSuffix: "",
+                hostOnly: false,
+                appliesToHostId: undefined,
               });
             }
+            partitions.push(
+              {
+                key: `${scopeKey}|shared|host:${liveState.hostId}`,
+                labelSuffix: ` (host: ${liveState.hostId})`,
+                hostOnly: false,
+                appliesToHostId: liveState.hostId,
+              },
+              {
+                key: `${scopeKey}|host-only|all`,
+                labelSuffix: " (host-only)",
+                hostOnly: true,
+                appliesToHostId: undefined,
+              },
+              {
+                key: `${scopeKey}|host-only|host:${liveState.hostId}`,
+                labelSuffix: ` (host-only: ${liveState.hostId})`,
+                hostOnly: true,
+                appliesToHostId: liveState.hostId,
+              },
+            );
 
-            const merges = await runAgentScopeCompactionPrompt({
-              paseo,
-              providerSlashModel,
-              cwd: os.homedir(),
-              scopeLabel: describeMemoryScope(candidateScope),
-              memories: selected.batch,
-              signal: controller.signal,
-            });
-            if (controller.signal.aborted || this.stopped) {
-              throw new Error("Schedule canceled.");
-            }
-            if (merges.some((m) => !isDetailShareableAcrossHosts({ ...m, sensitive: false }))) {
-              throw new Error(
-                "Compaction output contains restricted data. Sources left unchanged.",
+            for (const part of partitions) {
+              if (controller.signal.aborted || this.stopped) {
+                throw new Error("Schedule canceled.");
+              }
+              const freshPartState = this.service.getState();
+              if (!freshPartState.settings.enabled) {
+                break;
+              }
+              const partScopeAllowed =
+                resolveScopePolicies({
+                  availableScopes: [candidateScope],
+                  policies: freshPartState.scopePolicies,
+                }).scopes.length > 0;
+              if (
+                !partScopeAllowed ||
+                (candidateScope.type === "workspace" &&
+                  this.service.isWorkspaceArchived(candidateScope.id))
+              ) {
+                break;
+              }
+              const freshPartitionItems = freshPartState.details.filter(
+                (d) =>
+                  memoryScopeKey(d.scope) === scopeKey &&
+                  Boolean(d.hostOnly) === part.hostOnly &&
+                  (d.appliesToHostId ?? undefined) === part.appliesToHostId &&
+                  this.isDetailEligibleForAutoCompaction(d),
               );
-            }
-            if (merges.length > 0) {
-              const applied = await this.service.enqueueWrite(() =>
-                this.service.applyScheduledCompaction(candidateScope, merges, {
-                  expectedVersions,
-                  expectedWorkspaceEpoch: liveWsEpoch,
-                  signal: controller.signal,
-                }),
-              );
-              mergedGroups += applied.mergedGroups;
-              supersededCount += applied.supersededCount;
+
+              const cursor = this.scopeBatchCursors.get(part.key) ?? 0;
+              const selected = selectCompactionBatch(freshPartitionItems, cursor);
+              skippedLongCountTotal += selected.skippedLongCount;
+              this.scopeBatchCursors.set(part.key, selected.nextOffset);
+
+              if (selected.batch.length < 2) {
+                continue;
+              }
+
+              const expectedVersions = new Map<string, ExpectedCompactionSourceVersion>();
+              for (const item of selected.batch) {
+                expectedVersions.set(item.id, {
+                  updatedAt: item.updatedAt,
+                  contentDigest: createHash("sha256")
+                    .update(item.content, "utf8")
+                    .digest("hex"),
+                });
+              }
+
+              const result = await runAgentScopeCompactionPrompt({
+                paseo,
+                providerSlashModel,
+                cwd: os.homedir(),
+                scopeLabel: `${describeMemoryScope(candidateScope)}${part.labelSuffix}`,
+                currentHostId: freshPartState.hostId,
+                memories: selected.batch,
+                signal: controller.signal,
+              });
+              if (controller.signal.aborted || this.stopped) {
+                throw new Error("Schedule canceled.");
+              }
+              if (
+                result.merges.some(
+                  (m) => !isDetailSafeForBackgroundProcessing({ ...m, sensitive: false }),
+                )
+              ) {
+                throw new Error(
+                  "Compaction output contains restricted data. Sources left unchanged.",
+                );
+              }
+              if (result.merges.length > 0 || result.retirements.length > 0) {
+                const applied = await this.service.enqueueWrite(() =>
+                  this.service.applyScheduledCompaction(candidateScope, result.merges, {
+                    retirements: result.retirements,
+                    expectedVersions,
+                    expectedWorkspaceEpoch: liveWsEpoch,
+                    signal: controller.signal,
+                  }),
+                );
+                mergedGroups += applied.mergedGroups;
+                supersededCount += applied.supersededCount;
+                retiredCount += applied.retiredCount;
+              }
             }
           }
         }
@@ -472,12 +624,13 @@ export class MemoryScheduleRunner {
       if (sched.kind === "agent-compact") {
         const longNote =
           skippedLongCountTotal > 0 ? ` (skipped ${skippedLongCountTotal} oversized)` : "";
+        const retireNote = retiredCount > 0 ? `, retired ${retiredCount}` : "";
         parts.push(
-          mergedGroups > 0
-            ? `Agent (${usedModelLabel}) merged ${supersededCount} into ${mergedGroups}${longNote}`
+          mergedGroups > 0 || retiredCount > 0
+            ? `Agent (${usedModelLabel}) merged ${supersededCount} into ${mergedGroups}${retireNote}${longNote}`
             : usedModelLabel
-              ? `Agent (${usedModelLabel}) found no duplicates in current batch${longNote}`
-              : `Fewer than 4 compactable memories per scope (skipped LLM call)${longNote}`,
+              ? `Agent (${usedModelLabel}) found no duplicates or obsolete items${longNote}`
+              : `Fewer than 2 compactable memories per scope (skipped LLM call)${longNote}`,
         );
       }
       parts.push(

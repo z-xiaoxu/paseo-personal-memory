@@ -83,6 +83,8 @@ export function WorkspaceMemoryPanel({
           category: value.category,
           keywords: value.keywords,
           scope: value.scope,
+          hostOnly: value.hostOnly,
+          appliesToHostId: value.appliesToHostId,
         });
       } else {
         await createMemory({
@@ -91,6 +93,8 @@ export function WorkspaceMemoryPanel({
           category: value.category,
           keywords: value.keywords,
           scope: value.scope,
+          hostOnly: value.hostOnly,
+          ...(value.appliesToHostId ? { appliesToHostId: value.appliesToHostId } : {}),
           origin: "explicit",
           sourceAgentId: "workspace-panel",
         });

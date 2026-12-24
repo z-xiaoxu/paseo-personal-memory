@@ -108,7 +108,10 @@ export function tokenizeMemoryText(value: string): string[] {
 
 function createDocument(detail: MemoryDetail): IndexedMemoryDocument {
   const titleTokens = new Set(tokenizeMemoryText(detail.title));
-  const keywordTokens = new Set(tokenizeMemoryText(detail.keywords.join(" ")));
+  const keywordSource = detail.appliesToHostId
+    ? [...detail.keywords, detail.appliesToHostId]
+    : detail.keywords;
+  const keywordTokens = new Set(tokenizeMemoryText(keywordSource.join(" ")));
   const contentTokens = tokenizeMemoryText(detail.content);
   const tokens = [...titleTokens, ...keywordTokens, ...contentTokens];
   return {

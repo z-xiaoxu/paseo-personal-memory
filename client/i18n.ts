@@ -50,6 +50,8 @@ export const memoryTranslations = defineTranslations({
       },
       card: {
         meta: "Source: {{sources}} · Used {{uses}}x · 👍 {{helpful}}",
+        hostOnly: "Local only",
+        appliesToHost: "Host: {{host}}",
         promoteToProject: "Promote to Project",
         helpful: "Helpful",
         outdated: "Outdated",
@@ -60,6 +62,11 @@ export const memoryTranslations = defineTranslations({
         titleLabel: "Title",
         titlePlaceholder: "e.g. Run typecheck before committing",
         scopeLabel: "Scope",
+        hostModeLabel: "Host applicability & sync",
+        hostModeAll: "All hosts (shared)",
+        hostModeThis: "This host (shared)",
+        hostModeOther: "Host: {{host}} (shared)",
+        hostModeLocal: "Local only (no sync)",
         selectProjectHint:
           "Choose a registered Paseo project (matches the exact project ID queried by agents):",
         noProjectWarning:
@@ -378,6 +385,8 @@ export const memoryTranslations = defineTranslations({
       },
       card: {
         meta: "来源: {{sources}} · 引用 {{uses}} 次 · 👍 {{helpful}}",
+        hostOnly: "仅本机不导出",
+        appliesToHost: "适用主机: {{host}}",
         promoteToProject: "晋升到项目",
         helpful: "有用",
         outdated: "过时",
@@ -388,6 +397,11 @@ export const memoryTranslations = defineTranslations({
         titleLabel: "标题",
         titlePlaceholder: "例如：代码提交前必须跑 typecheck",
         scopeLabel: "作用域",
+        hostModeLabel: "适用主机与同步策略",
+        hostModeAll: "所有主机（共享）",
+        hostModeThis: "当前主机（共享可读）",
+        hostModeOther: "主机 {{host}}（共享）",
+        hostModeLocal: "仅本机（不同步）",
         selectProjectHint:
           "选择 Paseo 已注册项目（与 Agent 查询的项目标识严格一致）：",
         noProjectWarning:

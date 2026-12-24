@@ -1013,7 +1013,7 @@ describe("MemoryStore", () => {
         },
       ],
     );
-    expect(mergedRes).toEqual({ mergedGroups: 1, supersededCount: 2 });
+    expect(mergedRes).toEqual({ mergedGroups: 1, supersededCount: 2, retiredCount: 0 });
     for (const src of mergeTargets) {
       expect(lruStore.getCatalogEntry(src.id)?.status).toBe("superseded");
     }
@@ -1095,7 +1095,7 @@ describe("MemoryStore", () => {
       ],
       { expectedVersions: staleVersions },
     );
-    expect(rejectedMissingSource).toEqual({ mergedGroups: 0, supersededCount: 0 });
+    expect(rejectedMissingSource).toEqual({ mergedGroups: 0, supersededCount: 0, retiredCount: 0 });
 
     // Simulate user editing B while LLM is running -> [A, B] with stale version MUST be rejected!
     store.update({ editDetail: { id: itemB!.id, content: "用户刚改过的新正文 B" } });
@@ -1113,7 +1113,7 @@ describe("MemoryStore", () => {
       ],
       { expectedVersions: staleVersions },
     );
-    expect(rejectedEditedSource).toEqual({ mergedGroups: 0, supersededCount: 0 });
+    expect(rejectedEditedSource).toEqual({ mergedGroups: 0, supersededCount: 0, retiredCount: 0 });
     expect(store.getDetail(itemB!.id)?.content).toBe("用户刚改过的新正文 B");
 
     // Fresh versions succeed and preserve earliest validUntil + unhelpfulCount!
@@ -1136,7 +1136,7 @@ describe("MemoryStore", () => {
       ],
       { expectedVersions: freshVersions },
     );
-    expect(validMerge).toEqual({ mergedGroups: 1, supersededCount: 2 });
+    expect(validMerge).toEqual({ mergedGroups: 1, supersededCount: 2, retiredCount: 0 });
     const mergedAB = store.getState().details.find((d) => d.title === "最新合并规范 AB")!;
     expect(mergedAB.validUntil).toBe(futureDeadlineA);
     expect(mergedAB.unhelpfulCount).toBe(1);

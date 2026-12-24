@@ -507,7 +507,7 @@ const CompactionMergeGroupSchema = z.object({
     .refine((ids) => new Set(ids).size === ids.length, "Duplicate source IDs"),
   title: z.string().trim().min(1).max(120),
   category: z.enum(["preference", "fact", "procedure", "decision", "project", "other"]),
-  content: z.string().trim().min(1).max(6000),
+  content: z.string().trim().min(1).max(1_600),
   keywords: z.preprocess(
     (val) => normalizeStringList(val, 12),
     z.array(z.string().min(1)).max(12).default([]),
@@ -515,13 +515,25 @@ const CompactionMergeGroupSchema = z.object({
   importance: z.number().min(0).max(1).default(0.8),
 });
 
+const CompactionRetirementSchema = z.object({
+  id: z.string().trim().min(1),
+  reason: z.string().trim().min(1).max(200).optional(),
+});
+
 const CompactionResponseSchema = z.object({
-  merges: z.array(CompactionMergeGroupSchema).max(10),
+  merges: z.array(CompactionMergeGroupSchema).max(10).default([]),
+  retirements: z.array(CompactionRetirementSchema).max(10).default([]),
 });
 
 export type CompactionMergeGroup = z.infer<typeof CompactionResponseSchema>["merges"][number];
+export type CompactionRetirement = z.infer<typeof CompactionResponseSchema>["retirements"][number];
+export interface CompactionPromptResult {
+  merges: CompactionMergeGroup[];
+  retirements: CompactionRetirement[];
+}
 
 export const MAX_COMPACTABLE_CONTENT_CHARS = 1_600;
+const MIN_COMPACTION_BATCH_ITEMS = 2;
 const MAX_COMPACTION_BATCH_ITEMS = 25;
 const MAX_COMPACTION_BATCH_CHARS = 24_000;
 
@@ -542,7 +554,7 @@ export function selectCompactionBatch(
     return true;
   });
 
-  if (eligible.length < 4) {
+  if (eligible.length < MIN_COMPACTION_BATCH_ITEMS) {
     return { batch: [], nextOffset: 0, skippedLongCount };
   }
 
@@ -558,7 +570,7 @@ export function selectCompactionBatch(
   ) {
     const item = eligible[idx]!;
     const itemCost = item.title.length + item.content.length + 120;
-    if (batch.length >= 4 && charTotal + itemCost > MAX_COMPACTION_BATCH_CHARS) {
+    if (batch.length >= MIN_COMPACTION_BATCH_ITEMS && charTotal + itemCost > MAX_COMPACTION_BATCH_CHARS) {
       break;
     }
     batch.push(item);
@@ -576,35 +588,43 @@ export async function runAgentScopeCompactionPrompt(options: {
   providerSlashModel: string;
   cwd: string;
   scopeLabel: string;
+  currentHostId?: string;
   memories: readonly MemoryDetail[];
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<CompactionMergeGroup[]> {
+}): Promise<CompactionPromptResult> {
   if (options.signal?.aborted) {
     throw new Error("Compaction request aborted.");
   }
-  if (options.memories.length < 4) return [];
+  if (options.memories.length < MIN_COMPACTION_BATCH_ITEMS) {
+    return { merges: [], retirements: [] };
+  }
 
-  const candidateIds = new Set(options.memories.map((m) => m.id));
+  const candidateById = new Map(options.memories.map((m) => [m.id, m]));
+  const todayIso = new Date().toISOString().slice(0, 10);
 
   const systemPrompt = [
-    "You are a hidden memory compaction engine. Review active memories within a single scope and merge ONLY redundant, overlapping, or fragmented entries covering the same topic.",
-    "Return ONLY valid JSON matching: {\"merges\": [{ \"sourceIds\": [string, string, ...], \"title\": string, \"category\": \"preference\"|\"fact\"|\"procedure\"|\"decision\"|\"project\"|\"other\", \"content\": string, \"keywords\": string[], \"importance\": number(0..1) }]}.",
+    "You are a hidden memory compaction and pruning engine. Review active memories within a single scope partition to increase information density and retire clearly obsolete one-off notes.",
+    "Return ONLY valid JSON matching: {\"merges\": [{ \"sourceIds\": [string, string, ...], \"title\": string, \"category\": \"preference\"|\"fact\"|\"procedure\"|\"decision\"|\"project\"|\"other\", \"content\": string, \"keywords\": string[], \"importance\": number(0..1) }], \"retirements\": [{ \"id\": string, \"reason\": string }]}.",
     "Rules:",
-    "1. Only group memories that genuinely overlap or belong to the exact same topic (`sourceIds` MUST contain at least 2 exact IDs from the input list). Leave distinct unrelated memories untouched!",
-    "2. Return {\"merges\": []} if all memories are already concise and distinct.",
-    "3. Preserve ALL accurate facts, constraints, edge cases, and user preferences from every merged source memory without dropping details; keep the original language.",
+    "1. `merges`: group ONLY overlapping, duplicate, or fragmented memories on the same topic (`sourceIds` MUST contain >= 2 exact IDs from the input). Distill durable conclusions, rules, constraints, and root causes into dense, concise text (`<= 1600` chars); strip chronological narration, repeated phrasing, and transient debug chatter. Keep the original language.",
+    "2. `retirements`: retire ONLY clearly obsolete, completed one-off status notes (such as past deployment/PPE/staging states, temporary debug flags, or already-finished task steps) whose `origin` is `automatic`. NEVER retire `origin=explicit` entries, durable user preferences, repository rules, or evergreen root causes.",
+    "3. Return {\"merges\": [], \"retirements\": []} if all memories are already concise, distinct, and still relevant.",
     "4. CRITICAL: Do NOT call any tools, do NOT run shell commands, and do NOT read or modify files. Reply with ONLY the raw JSON object.",
-    "5. Use at most 10 groups and 10 source IDs per group. Limit titles to 100 characters, content to 6000 characters and keywords to 8 terms. Skip a group if preserving its facts would exceed these limits.",
+    "5. At most 10 merge groups (each 2..10 source IDs) and at most 10 retirements. Limit titles to 100 chars, merged content to 1600 chars, and keywords to 8 terms. Do not list the same ID in both `merges` and `retirements`.",
   ].join("\n");
 
   const userLines = [
     `## Scope: ${options.scopeLabel}`,
-    "## Active Memories (full untruncated content; use exact `id` values in `sourceIds`):",
-    ...options.memories.map(
-      (m) =>
-        `- id=${m.id} | title=${redactMemorySecrets(m.title)} | category=${m.category} | uses=${m.useCount} | importance=${m.importance} | content=${JSON.stringify(redactMemorySecrets(m.content))}`,
-    ),
+    ...(options.currentHostId ? [`## Current host ID: ${options.currentHostId}`] : []),
+    `## Current date (UTC): ${todayIso}`,
+    "## Active Memories (use exact `id` values):",
+    ...options.memories.map((m) => {
+      const created = m.createdAt.slice(0, 10);
+      const lastActive = (m.lastUsedAt ?? m.lastAccessedAt ?? m.contentUpdatedAt ?? m.updatedAt).slice(0, 10);
+      const hostTag = m.appliesToHostId ? ` | appliesToHost=${m.appliesToHostId}` : "";
+      return `- id=${m.id} | title=${redactMemorySecrets(m.title)} | category=${m.category} | origin=${m.origin}${hostTag} | created=${created} | lastActive=${lastActive} | uses=${m.useCount} | importance=${m.importance} | content=${JSON.stringify(redactMemorySecrets(m.content))}`;
+    }),
   ];
 
   const handle = await options.paseo.agents.create({
@@ -685,12 +705,24 @@ export async function runAgentScopeCompactionPrompt(options: {
     const used = new Set<string>();
     for (const group of parsedResult.data.merges) {
       for (const id of group.sourceIds) {
-        if (!candidateIds.has(id) || used.has(id))
+        if (!candidateById.has(id) || used.has(id))
           throw new Error("Invalid or reused compaction source ID.");
         used.add(id);
       }
     }
-    return parsedResult.data.merges;
+    const validRetirements: CompactionRetirement[] = [];
+    for (const item of parsedResult.data.retirements) {
+      const target = candidateById.get(item.id);
+      if (!target || used.has(item.id) || target.origin !== "automatic") {
+        continue;
+      }
+      used.add(item.id);
+      validRetirements.push(item);
+    }
+    return {
+      merges: parsedResult.data.merges,
+      retirements: validRetirements,
+    };
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
     await handle.archive().catch(() => undefined);

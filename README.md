@@ -181,9 +181,8 @@ paseo plugin remove personal-memory
 - **`project`（项目）**：绑定到 Paseo 注册项目 ID 的长期技术栈、代码规范与架构决策，同项目下所有工作区共享。
 - **`workspace`（工作区）**：当前任务下主 Agent 与 Subagent 的临时协作笔记与中间结论。
 - **归档晋升**：当开启 `promoteWorkspaceOnArchive` 且工作区被归档时，满足以下任一条件的 `workspace` 记忆会自动晋升到所属 `project` 作用域，其余临时协作笔记自动标记为 `expired`：
-  - 分类为 `decision`
   - 被标记过“有用”（`helpfulCount > 0`）
-  - 重要度 `importance >= 0.8`
+  - 重要度 `importance >= 0.85`
 
 ---
 

@@ -770,13 +770,15 @@ export class MemoryService {
       importance: number;
     }>,
     options?: {
+      retirements?: ReadonlyArray<{ id: string; reason?: string }>;
       expectedVersions?: ReadonlyMap<string, ExpectedCompactionSourceVersion>;
       expectedWorkspaceEpoch?: number;
       signal?: AbortSignal;
     },
-  ): Promise<{ mergedGroups: number; supersededCount: number }> {
+  ): Promise<{ mergedGroups: number; supersededCount: number; retiredCount: number }> {
     const normalizedScope = normalizeMemoryScope(scope);
     const res = await this.store.applyCompactedMergeBatchAsync(normalizedScope, merges, {
+      retirements: options?.retirements,
       expectedVersions: options?.expectedVersions,
       signal: options?.signal,
       preCommitCheck: () => {
@@ -796,7 +798,7 @@ export class MemoryService {
         return true;
       },
     });
-    if (res.mergedGroups > 0) {
+    if (res.mergedGroups > 0 || res.retiredCount > 0) {
       const state = this.store.getState();
       this.refreshTrackedIndexes(state);
       this.onChanged(state);
@@ -871,6 +873,8 @@ export class MemoryService {
       scope: MemoryScope;
       importance: number;
       origin?: "automatic" | "explicit";
+      hostOnly?: boolean;
+      appliesToHostId?: string;
     },
   ): MemoryDetail {
     const normalizedScope = normalizeMemoryScope(input.scope);
@@ -917,6 +921,8 @@ export class MemoryService {
         scope: normalizedScope,
         origin: effectiveOrigin,
         sensitive: containsSensitivePersonalData(`${input.title}\n${input.content}`),
+        hostOnly: input.hostOnly,
+        appliesToHostId: input.appliesToHostId,
         sourceAgentId: agent.agentId,
       });
 
@@ -968,6 +974,15 @@ export class MemoryService {
       if (!entry || !isMemoryScopeVisible(entry.scope, context.scopes)) {
         throw new Error(`Memory "${id}" not found or out of scope.`);
       }
+      if (
+        value !== "helpful" &&
+        entry.appliesToHostId &&
+        entry.appliesToHostId !== state.hostId
+      ) {
+        throw new Error(
+          `Memory "${id}" belongs to host "${entry.appliesToHostId}" (current host is "${state.hostId}"); agents cannot invalidate another host's environment memory.`,
+        );
+      }
 
       this.update({ feedback: { id, value } });
       return { id: entry.id, title: entry.title };
@@ -1001,10 +1016,22 @@ export class MemoryService {
       }
 
       if (input.ids && input.ids.length > 0) {
-        const visibleIds = input.ids.filter((id) => {
+        const visibleIds: string[] = [];
+        let blockedForeignCount = 0;
+        for (const id of input.ids) {
           const entry = this.store.getCatalogEntry(id);
-          return entry !== null && isMemoryScopeVisible(entry.scope, context.scopes);
-        });
+          if (!entry || !isMemoryScopeVisible(entry.scope, context.scopes)) continue;
+          if (entry.appliesToHostId && entry.appliesToHostId !== state.hostId) {
+            blockedForeignCount += 1;
+            continue;
+          }
+          visibleIds.push(id);
+        }
+        if (visibleIds.length === 0 && blockedForeignCount > 0) {
+          throw new Error(
+            `Cannot delete memories bound to another host from current host "${state.hostId}".`,
+          );
+        }
         if (visibleIds.length > 0) {
           this.update({ deleteDetailIds: visibleIds });
         }
@@ -1012,7 +1039,9 @@ export class MemoryService {
       }
 
       if (input.query?.trim()) {
-        const scopedDetails = this.store.getDetailsForScopes(context.scopes);
+        const scopedDetails = this.store
+          .getDetailsForScopes(context.scopes)
+          .filter((d) => !d.appliesToHostId || d.appliesToHostId === state.hostId);
         const matches = matchMemoriesForForget(input.query.trim(), scopedDetails, context.scopes);
         const matchedIds = matches.slice(0, 10).map((d) => d.id);
         if (matchedIds.length > 0) {
@@ -1059,10 +1088,7 @@ export class MemoryService {
       for (const detail of wsDetails) {
         const negativeDominated = detail.unhelpfulCount > detail.helpfulCount;
         const isHighValue =
-          !negativeDominated &&
-          (detail.category === "decision" ||
-            detail.helpfulCount > 0 ||
-            detail.importance >= 0.8);
+          !negativeDominated && (detail.helpfulCount > 0 || detail.importance >= 0.85);
 
         if (promoteHighValue && projectId?.trim() && isHighValue) {
           this.store.update({
@@ -1104,6 +1130,7 @@ export class MemoryService {
     return this.agentIndex.systemPromptForAgent(agentId, {
       projectId: options?.projectId,
       workspaceId: options?.workspaceId,
+      currentHostId: state.hostId,
       isSubagent: options?.isSubagent,
       encryptedAtRest: state.settings.encryptAtRest,
       proactiveStewardship: state.settings.autoExtract,
@@ -1178,6 +1205,7 @@ export class MemoryService {
         systemPrompt: this.agentIndex.systemPromptForAgent(agent.agentId, {
           projectId: agent.projectId,
           workspaceId: agent.workspaceId,
+          currentHostId: state.hostId,
           isSubagent: agent.isSubagent,
           encryptedAtRest: settings.encryptAtRest,
           readOnly: true,
@@ -1218,6 +1246,7 @@ export class MemoryService {
       systemPrompt: this.agentIndex.systemPromptForAgent(agent.agentId, {
         projectId: agent.projectId,
         workspaceId: agent.workspaceId,
+        currentHostId: state.hostId,
         isSubagent: agent.isSubagent,
         encryptedAtRest: settings.encryptAtRest,
         proactiveStewardship: settings.autoExtract,
@@ -1255,6 +1284,7 @@ export class MemoryService {
         systemPrompt: this.agentIndex.systemPromptForAgent(agent.agentId, {
           projectId: agent.projectId,
           workspaceId: agent.workspaceId,
+          currentHostId: state.hostId,
           isSubagent: agent.isSubagent,
           encryptedAtRest: settings.encryptAtRest,
           readOnly: true,
@@ -1298,6 +1328,7 @@ export class MemoryService {
       systemPrompt: this.agentIndex.systemPromptForAgent(agent.agentId, {
         projectId: agent.projectId,
         workspaceId: agent.workspaceId,
+        currentHostId: state.hostId,
         isSubagent: agent.isSubagent,
         encryptedAtRest: settings.encryptAtRest,
         proactiveStewardship: settings.autoExtract,
@@ -1393,7 +1424,9 @@ export class MemoryService {
           };
         }
 
-        const scopedDetails = this.store.getDetailsForScopes(context.scopes);
+        const scopedDetails = this.store
+          .getDetailsForScopes(context.scopes)
+          .filter((d) => !d.appliesToHostId || d.appliesToHostId === state.hostId);
         const memoryIds = command.all
           ? scopedDetails.map((d) => d.id)
           : matchMemoriesForForget(command.query, scopedDetails, context.scopes)
@@ -1820,8 +1853,15 @@ export class MemoryService {
               const approvedExisting = item.id ? allowedRelatedById.get(item.id) : undefined;
               const verifiedRevisionId =
                 approvedExisting &&
-                memoryScopeKey(approvedExisting.scope) === memoryScopeKey(targetScope)
+                memoryScopeKey(approvedExisting.scope) === memoryScopeKey(targetScope) &&
+                (!approvedExisting.appliesToHostId ||
+                  approvedExisting.appliesToHostId === commitState.hostId)
                   ? approvedExisting.id
+                  : undefined;
+
+              const safeAppliesToHostId =
+                item.appliesToHostId && item.appliesToHostId.trim() === commitState.hostId
+                  ? commitState.hostId
                   : undefined;
 
               const outcome = this.store.upsertExtractedMemoryWithStatus({
@@ -1833,6 +1873,7 @@ export class MemoryService {
                 scope: targetScope,
                 origin: explicit ? "explicit" : "automatic",
                 sensitive: decision.sensitive,
+                appliesToHostId: safeAppliesToHostId,
                 sourceAgentId: commitAgent.agentId,
                 sourceRef,
               });

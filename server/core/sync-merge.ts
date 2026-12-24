@@ -48,6 +48,7 @@ export const HostSyncDetailSchema = z.object({
   useCount: z.number().int().nonnegative().default(0),
   helpfulCount: z.number().int().nonnegative().default(0),
   unhelpfulCount: z.number().int().nonnegative().default(0),
+  appliesToHostId: z.string().trim().min(1).optional(),
 });
 export type HostSyncDetail = z.infer<typeof HostSyncDetailSchema>;
 
@@ -90,7 +91,7 @@ function isLinkedProjectKey(key: string | undefined): key is string {
   return key !== undefined && (key.startsWith("manual:") || isRemoteProjectKey(key));
 }
 
-export function isDetailShareableAcrossHosts(detail: {
+export function isDetailSafeForBackgroundProcessing(detail: {
   title: string;
   content: string;
   keywords: readonly string[];
@@ -109,6 +110,17 @@ export function isDetailShareableAcrossHosts(detail: {
   const combined = [detail.title, detail.content, ...detail.keywords].join("\n");
   if (containsSensitivePersonalData(combined)) return false;
   return true;
+}
+
+export function isDetailShareableAcrossHosts(detail: {
+  title: string;
+  content: string;
+  keywords: readonly string[];
+  sensitive: boolean;
+  hostOnly?: boolean;
+}): boolean {
+  if (detail.hostOnly) return false;
+  return isDetailSafeForBackgroundProcessing(detail);
 }
 
 export interface ProjectKeyRegistry {
@@ -163,6 +175,10 @@ export function buildOutboundHostSyncPayload(input: {
 
   for (const detail of input.details) {
     if (detail.scope.type !== "global" && detail.scope.type !== "project") {
+      continue;
+    }
+
+    if (detail.hostOnly) {
       continue;
     }
 
@@ -222,6 +238,7 @@ export function buildOutboundHostSyncPayload(input: {
       useCount: detail.useCount,
       helpfulCount: detail.helpfulCount,
       unhelpfulCount: detail.unhelpfulCount,
+      ...(detail.appliesToHostId ? { appliesToHostId: detail.appliesToHostId } : {}),
     });
   }
 
@@ -330,6 +347,10 @@ export function planHostSyncMerge(input: {
   for (const local of input.localDetails) {
     const origin = local.syncOrigin ?? { hostId: input.localHostId, memoryId: local.id };
     const key = memorySyncOriginKey(origin);
+    if (local.hostOnly) {
+      localByOriginKey.set(key, local);
+      continue;
+    }
     if (nextDeletionTombstones[key]) {
       deleteLocalIds.push(local.id);
       continue;
@@ -392,6 +413,9 @@ export function planHostSyncMerge(input: {
       delete nextRetirements[originKey];
     }
     const existing = localByOriginKey.get(originKey);
+    if (existing?.hostOnly) {
+      continue;
+    }
     if (!existing) {
       const suppressed = nextSuppressedVersions[originKey];
       if (suppressed && compareSyncVersions(incomingDetail.version, suppressed) <= 0) {

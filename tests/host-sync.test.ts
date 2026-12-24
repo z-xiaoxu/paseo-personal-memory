@@ -482,7 +482,7 @@ describe("HostSync V3 Lite (Peer-to-Peer Encrypted Periodic Sync)", () => {
         importance: 0.9,
       },
     ]);
-    expect(compacted).toEqual({ mergedGroups: 1, supersededCount: 2 });
+    expect(compacted).toEqual({ mergedGroups: 1, supersededCount: 2, retiredCount: 0 });
 
     // Trigger local capacity LRU eviction on Host B (maxActiveMemories=10, add 8 filler entries)
     for (let i = 1; i <= 8; i += 1) {
@@ -577,15 +577,16 @@ describe("HostSync V3 Lite (Peer-to-Peer Encrypted Periodic Sync)", () => {
     } as any;
 
     // 1. Direct prompt parsing clamps >12 keywords to 12 instead of throwing ZodError
-    const merges = await runAgentScopeCompactionPrompt({
+    const compacted = await runAgentScopeCompactionPrompt({
       paseo: fakePaseo,
       providerSlashModel: "codex/gpt-5",
       cwd: home,
       scopeLabel: "Global",
       memories: items,
     });
-    expect(merges).toHaveLength(1);
-    expect(merges[0]!.keywords).toHaveLength(12);
+    expect(compacted.merges).toHaveLength(1);
+    expect(compacted.merges[0]!.keywords).toHaveLength(12);
+    expect(compacted.retirements).toHaveLength(0);
 
     // 2. triggerScheduleFromRpc returns promptly for slow agent-compact instead of hitting 30s RPC timeout
     const runner = new MemoryScheduleRunner({
@@ -616,5 +617,147 @@ describe("HostSync V3 Lite (Peer-to-Peer Encrypted Periodic Sync)", () => {
     expect(finalStatus?.running).toBe(false);
     expect(finalStatus?.lastError).toBeNull();
     runner.stop();
+  });
+
+  it("excludes hostOnly memories from outbound host-sync and retracts when toggled to hostOnly", () => {
+    const dirA = createTempHome("pmem-hostonly-a-");
+    const dirB = createTempHome("pmem-hostonly-b-");
+    const storeA = new MemoryStore({ homeDir: dirA, hostId: "host-a" });
+    const storeB = new MemoryStore({ homeDir: dirB, hostId: "host-b" });
+
+    storeA.update({
+      createDetail: {
+        title: "Host A local gh path",
+        content: "gh is at ~/.local/bin/gh",
+        category: "fact",
+        keywords: ["gh"],
+        scope: { type: "global" },
+        hostOnly: true,
+      },
+    });
+    storeA.update({
+      createDetail: {
+        title: "Shared style preference",
+        content: "Use concise bullet points",
+        category: "preference",
+        keywords: ["style"],
+        scope: { type: "global" },
+      },
+    });
+
+    const out1 = storeA.buildHostSyncOutboundPayload(new Map());
+    expect(out1.excludedSensitiveCount).toBe(0);
+    expect(out1.payload.details).toHaveLength(1);
+    expect(out1.payload.details[0]!.title).toBe("Shared style preference");
+
+    storeB.applyHostSyncIncomingPayload({
+      senderReplicaId: out1.payload.replicaId,
+      sequence: 1,
+      incoming: out1.payload,
+      projectIdsByKey: new Map(),
+      projectKeyById: new Map(),
+      checkInboundReplay: false,
+    });
+    expect(storeB.getState().details.filter((d) => d.status === "active")).toHaveLength(1);
+
+    // Toggle shared entry to hostOnly=true on host A -> retracts from host B on next sync
+    const sharedIdA = storeA
+      .getState()
+      .details.find((d) => d.title === "Shared style preference")!.id;
+    storeA.update({ editDetail: { id: sharedIdA, hostOnly: true } });
+
+    const out2 = storeA.buildHostSyncOutboundPayload(new Map());
+    expect(out2.payload.details).toHaveLength(0);
+    expect(out2.payload.tombstones.length).toBeGreaterThanOrEqual(1);
+
+    storeB.applyHostSyncIncomingPayload({
+      senderReplicaId: out2.payload.replicaId,
+      sequence: 2,
+      incoming: out2.payload,
+      projectIdsByKey: new Map(),
+      projectKeyById: new Map(),
+      checkInboundReplay: false,
+    });
+    expect(storeB.getState().details.filter((d) => d.status === "active")).toHaveLength(0);
+  });
+
+  it("shares appliesToHostId memories across hosts while blocking cross-host agent invalidation, deletion, overwrite, and compaction", async () => {
+    const dirA = createTempHome("pmem-applies-a-");
+    const dirB = createTempHome("pmem-applies-b-");
+    const storeA = new MemoryStore({ homeDir: dirA, hostId: "devbox-linux" });
+    const storeB = new MemoryStore({ homeDir: dirB, hostId: "macbook-pro" });
+    const svcA = new MemoryService({ store: storeA });
+    const svcB = new MemoryService({ store: storeB });
+
+    // DevBox saves its gh path with appliesToHostId = "devbox-linux" (shared, NOT hostOnly)
+    svcA.saveAgentMemory(
+      { agentId: "agent-a", isSubagent: false },
+      {
+        title: "GitHub CLI path",
+        content: "On Linux DevBox, gh is at ~/.local/bin/gh.",
+        category: "fact",
+        keywords: ["gh"],
+        scope: { type: "global" },
+        importance: 0.8,
+        appliesToHostId: "devbox-linux",
+      },
+    );
+
+    const outA = storeA.buildHostSyncOutboundPayload(new Map());
+    expect(outA.payload.details).toHaveLength(1);
+    expect(outA.payload.details[0]!.appliesToHostId).toBe("devbox-linux");
+
+    storeB.applyHostSyncIncomingPayload({
+      senderReplicaId: outA.payload.replicaId,
+      sequence: 1,
+      incoming: outA.payload,
+      projectIdsByKey: new Map(),
+      projectKeyById: new Map(),
+      checkInboundReplay: false,
+    });
+
+    const syncedOnMac = storeB.getState().details.find((d) => d.appliesToHostId === "devbox-linux")!;
+    expect(syncedOnMac).toBeTruthy();
+
+    // Mac saves its OWN gh path with same title -> coexists cleanly without overwriting DevBox's record!
+    const macGh = svcB.saveAgentMemory(
+      { agentId: "agent-b", isSubagent: false },
+      {
+        title: "GitHub CLI path",
+        content: "On MacBook, gh is at /opt/homebrew/bin/gh.",
+        category: "fact",
+        keywords: ["gh"],
+        scope: { type: "global" },
+        importance: 0.8,
+        appliesToHostId: "macbook-pro",
+      },
+    );
+    expect(macGh.id).not.toBe(syncedOnMac.id);
+    expect(storeB.getState().details.filter((d) => d.status === "active")).toHaveLength(2);
+
+    // Mac agent CANNOT mark DevBox's memory outdated/incorrect/unhelpful or forget it!
+    for (const badFeedback of ["outdated", "incorrect", "unhelpful"] as const) {
+      expect(() =>
+        svcB.submitAgentFeedback({ agentId: "agent-b", isSubagent: false }, syncedOnMac.id, badFeedback),
+      ).toThrow(/belongs to host "devbox-linux"/);
+    }
+    expect(() =>
+      svcB.forgetAgentMemories({ agentId: "agent-b", isSubagent: false }, { ids: [syncedOnMac.id] }),
+    ).toThrow(/bound to another host/);
+
+    // Mac agent forget by query skips DevBox's memory and only deletes Mac's own memory
+    const deleted = svcB.forgetAgentMemories(
+      { agentId: "agent-b", isSubagent: false },
+      { query: "GitHub CLI path" },
+    );
+    expect(deleted).toBe(1);
+    expect(storeB.getCatalogEntry(syncedOnMac.id)?.status).toBe("active");
+
+    // Mac compaction CANNOT retire DevBox's memory
+    const compactRes = await svcB.applyScheduledCompaction({ type: "global" }, [], {
+      retirements: [{ id: syncedOnMac.id, reason: "wrong host" }],
+    });
+    expect(compactRes.retiredCount).toBe(0);
+    expect(storeB.getCatalogEntry(syncedOnMac.id)?.status).toBe("active");
   });
 });

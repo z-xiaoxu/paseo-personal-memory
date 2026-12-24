@@ -261,6 +261,8 @@ const MemoryReadStrictSchema = z.object({
   id: z.string().trim().min(1),
 });
 
+const MemorySaveHostModeSchema = z.enum(["all", "this", "local"]);
+
 const MemorySaveStrictSchema = z.object({
   title: z.string().trim().min(1).max(120),
   content: z.string().trim().min(1).max(8000),
@@ -268,6 +270,7 @@ const MemorySaveStrictSchema = z.object({
   keywords: z.array(z.string().trim().min(1)).max(12).optional(),
   scope: MemoryScopeTypeSchema.optional(),
   importance: z.number().min(0).max(1).optional(),
+  host: MemorySaveHostModeSchema.optional(),
 });
 
 const MemoryFeedbackStrictSchema = z.object({
@@ -326,6 +329,9 @@ export function createMemoryAgentTools(
           title: m.detail.title,
           category: m.detail.category,
           scope: describeMemoryScope(m.detail.scope),
+          appliesToHostId: m.detail.appliesToHostId ?? null,
+          originHostId: m.detail.syncOrigin?.hostId ?? state.hostId,
+          hostOnly: Boolean(m.detail.hostOnly),
           score: Number(m.score.toFixed(3)),
           reasons: m.reasons,
           sourceAgents: m.detail.sourceAgentIds,
@@ -336,7 +342,7 @@ export function createMemoryAgentTools(
         if (items.length === 0) {
           return {
             text: `No matching memories found for "${query}".`,
-            structuredContent: { items: [] },
+            structuredContent: { currentHostId: state.hostId, items: [] },
           };
         }
 
@@ -344,13 +350,23 @@ export function createMemoryAgentTools(
         // This prevents noisy keyword matches from self-reinforcing their retention score.
         assertNotAborted(signal);
 
-        const lines = items.map(
-          (item, idx) =>
-            `${idx + 1}. [${item.id}] (${item.scope} · ${item.category}) ${item.title}\n   ${item.snippet}`,
-        );
+        const lines = items.map((item, idx) => {
+          const hostParts = [
+            item.scope,
+            item.category,
+            ...(item.appliesToHostId ? [`host:${item.appliesToHostId}`] : []),
+            ...(item.originHostId &&
+            item.originHostId !== "compaction-v1" &&
+            item.originHostId !== item.appliesToHostId
+              ? [`from:${item.originHostId}`]
+              : []),
+            ...(item.hostOnly ? ["local-only"] : []),
+          ];
+          return `${idx + 1}. [${item.id}] (${hostParts.join(" · ")}) ${item.title}\n   ${item.snippet}`;
+        });
         return {
-          text: lines.join("\n"),
-          structuredContent: { items },
+          text: `Current host: ${state.hostId}\n${lines.join("\n")}`,
+          structuredContent: { currentHostId: state.hostId, items },
         };
       } catch (err) {
         return {
@@ -417,13 +433,29 @@ export function createMemoryAgentTools(
           }
         }
         assertNotAborted(signal);
+        const originHostId = detail.syncOrigin?.hostId ?? preState.hostId;
+        const metaLines = [
+          `- id: ${detail.id}`,
+          `- scope: ${describeMemoryScope(detail.scope)}`,
+          `- category: ${detail.category}`,
+          `- current_host: ${preState.hostId}`,
+          `- origin_host: ${originHostId}`,
+          ...(detail.appliesToHostId ? [`- applies_to_host: ${detail.appliesToHostId}`] : []),
+          ...(detail.hostOnly ? ["- host_only: true"] : []),
+          `- source_agents: ${detail.sourceAgentIds.join(", ")}`,
+          `- updated_at: ${detail.updatedAt}`,
+        ];
         return {
-          text: `# ${detail.title}\n\n- id: ${detail.id}\n- scope: ${describeMemoryScope(detail.scope)}\n- category: ${detail.category}\n- source_agents: ${detail.sourceAgentIds.join(", ")}\n- updated_at: ${detail.updatedAt}\n\n${detail.content}`,
+          text: `# ${detail.title}\n\n${metaLines.join("\n")}\n\n${detail.content}`,
           structuredContent: {
             id: detail.id,
             title: detail.title,
             category: detail.category,
             scope: detail.scope,
+            currentHostId: preState.hostId,
+            originHostId,
+            appliesToHostId: detail.appliesToHostId ?? null,
+            hostOnly: Boolean(detail.hostOnly),
             content: detail.content,
             sourceAgentIds: detail.sourceAgentIds,
             updatedAt: detail.updatedAt,
@@ -441,7 +473,7 @@ export function createMemoryAgentTools(
   const memorySave = defineAgentTool({
     name: "memory_save",
     title: "Save shared memory",
-    description: "Save shared memory (no secrets).",
+    description: "Save memory (no secrets).",
     input: z.object({
       title: z.string(),
       content: z.string(),
@@ -449,6 +481,7 @@ export function createMemoryAgentTools(
       keywords: z.array(z.string()).optional(),
       scope: MemoryScopeTypeSchema.optional(),
       importance: z.number().min(0).max(1).optional(),
+      host: MemorySaveHostModeSchema.optional(),
     }),
     async execute(rawInput, { agent, paseo, signal }) {
       try {
@@ -605,6 +638,11 @@ export function createMemoryAgentTools(
               service.store.reloadForWriteUnderActiveLock();
               service.syncAgentModeFromMetadata(ctx.agentId, ctx.modeOverride);
 
+              const hostMode = input.host ?? "all";
+              const isHostOnly = hostMode === "local";
+              const appliesToHostId =
+                hostMode === "this" || hostMode === "local" ? preState.hostId : undefined;
+
               return service.saveAgentMemory(ctx, {
                 title: input.title,
                 content: input.content,
@@ -612,6 +650,8 @@ export function createMemoryAgentTools(
                 keywords: input.keywords ?? [],
                 scope,
                 importance: input.importance ?? (ctx.isSubagent ? 0.75 : 0.7),
+                hostOnly: isHostOnly ? true : undefined,
+                appliesToHostId,
               });
             },
             {
@@ -621,13 +661,20 @@ export function createMemoryAgentTools(
             },
           );
         });
+        const hostTag = created.hostOnly
+          ? ` (host-only: ${created.appliesToHostId ?? "local"})`
+          : created.appliesToHostId
+            ? ` (applies to host: ${created.appliesToHostId})`
+            : "";
         return {
-          text: `Saved shared memory [${created.id}] "${created.title}" in ${describeMemoryScope(created.scope)}.`,
+          text: `Saved shared memory [${created.id}] "${created.title}" in ${describeMemoryScope(created.scope)}${hostTag}.`,
           structuredContent: {
             id: created.id,
             title: created.title,
             scope: created.scope,
             category: created.category,
+            hostOnly: Boolean(created.hostOnly),
+            appliesToHostId: created.appliesToHostId ?? null,
           },
         };
       } catch (err) {

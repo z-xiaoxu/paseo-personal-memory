@@ -9,6 +9,7 @@ import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { ENCRYPTED_PREFIX } from "../server/core/crypto";
 import { MemoryStore } from "../server/core/store";
+import { buildMemoryTotalDocument } from "../server/core/total-document";
 import {
   extractTurnExchangeFromTimeline,
   isSubagentOpenRequest,
@@ -1981,7 +1982,7 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
       ],
       { expectedWorkspaceEpoch: epochBeforeArchive },
     );
-    expect(wsCompacted).toEqual({ mergedGroups: 0, supersededCount: 0 });
+    expect(wsCompacted).toEqual({ mergedGroups: 0, supersededCount: 0, retiredCount: 0 });
 
     // 4. `pruneStaleIndexes` preserves non-index backup files in `agent-indexes/`!
     const customBackup = path.join(store.rootPath, "agent-indexes", "my-manual-notes.bak");
@@ -2261,7 +2262,7 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
         },
       ],
     );
-    expect(blockedByScopePolicy).toEqual({ mergedGroups: 0, supersededCount: 0 });
+    expect(blockedByScopePolicy).toEqual({ mergedGroups: 0, supersededCount: 0, retiredCount: 0 });
 
     // Cross-process archive detection: Process A marks workspace active, Process B archives on disk -> Process A detects archived!
     service.markWorkspaceActive("ws-cross-proc");
@@ -2329,13 +2330,13 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     expect(service.getState().lastExtractedAt).not.toBeNull();
 
     const archived = service.archiveWorkspaceMemories("ws-promo", "prj-promo", true);
-    expect(archived.expiredCount).toBe(1);
-    expect(archived.promotedTitles).toHaveLength(3);
+    expect(archived.expiredCount).toBe(2);
+    expect(archived.promotedTitles).toHaveLength(2);
 
     const byId = new Map(archived.state.details.map((d) => [d.id, d]));
     expect(byId.get(tempNote.id)?.status).toBe("expired");
+    expect(byId.get(decisionNote.id)?.status).toBe("expired");
     expect(byId.get(helpfulNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
-    expect(byId.get(decisionNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
     expect(byId.get(highImpNote.id)?.scope).toEqual({ type: "project", id: "prj-promo" });
   });
 
@@ -2471,5 +2472,160 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
       { paseo: {} as never, signal: new AbortController().signal },
     );
     expect(store.getCatalogEntry(wsMemId)?.status).toBe("active");
+  });
+
+  it("isolates hostOnly memories, persists first-run scheduleNextDueAt, supports compaction retirements, and enforces total index maxChars", async () => {
+    const dir = createTempHome("pmem-p0-p1-");
+    const store = new MemoryStore({ homeDir: dir });
+    const service = new MemoryService({ store });
+    const resolver = new WorkspaceProjectResolver();
+    const tools = createMemoryAgentTools(service, resolver);
+    const saveTool = tools.find((t) => t.name === "memory_save")!;
+
+    const toolCtx = {
+      agent: {
+        id: "agent-host",
+        workspaceId: null,
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/tmp/demo",
+        title: "main",
+        background: false,
+        metadata: { "personal-memory.mode": "on" },
+      },
+      paseo: {} as never,
+      signal: new AbortController().signal,
+    };
+
+    // 1. memory_save supports host: "local" (hostOnly) and host: "this" (shared, appliesToHostId)
+    const savedHost = await saveTool.execute(
+      {
+        title: "DevBox CLI path",
+        content: "Official gh lives at ~/.local/bin/gh on this Linux box.",
+        category: "fact",
+        scope: "global",
+        host: "local",
+      },
+      toolCtx,
+    );
+    expect(savedHost.isError).toBeUndefined();
+    const hostMemId = (savedHost.structuredContent as { id: string; hostOnly: boolean }).id;
+    expect((savedHost.structuredContent as { hostOnly: boolean }).hostOnly).toBe(true);
+    expect(store.getCatalogEntry(hostMemId)?.hostOnly).toBe(true);
+
+    const savedThisHost = await saveTool.execute(
+      {
+        title: "Linux DevBox proxy setup",
+        content: "DevBox uses sys-proxy-rd-relay on port 8118.",
+        category: "fact",
+        scope: "global",
+        host: "this",
+      },
+      toolCtx,
+    );
+    expect(savedThisHost.isError).toBeUndefined();
+    const thisHostMemId = (savedThisHost.structuredContent as { id: string; appliesToHostId: string | null }).id;
+    expect(store.getCatalogEntry(thisHostMemId)?.hostOnly).toBeUndefined();
+    expect(store.getCatalogEntry(thisHostMemId)?.appliesToHostId).toBe(store.getState().hostId);
+
+    // 2. Compaction retirements expire automatic entries, ignore explicit entries, and respect hostOnly partition
+    const autoStale = service.saveAgentMemory(
+      { agentId: "agent-host", isSubagent: false },
+      {
+        title: "Old PPE debug flag",
+        content: "Temporary skip_ecpm_threshold enabled for 4119",
+        category: "fact",
+        keywords: ["ppe"],
+        scope: { type: "global" },
+        importance: 0.7,
+      },
+    );
+    const explicitKeep = service.saveAgentMemory(
+      { agentId: "agent-host", isSubagent: false },
+      {
+        title: "Pinned rule",
+        content: "User explicitly pinned this preference",
+        category: "preference",
+        keywords: ["rule"],
+        scope: { type: "global" },
+        importance: 0.9,
+        origin: "explicit",
+      },
+    );
+
+    const compacted = await service.applyScheduledCompaction(
+      { type: "global" },
+      [
+        {
+          sourceIds: [hostMemId, autoStale.id],
+          title: "Invalid mixed merge",
+          category: "fact",
+          content: "Should be rejected because hostOnly differs",
+          keywords: ["mixed"],
+          importance: 0.8,
+        },
+      ],
+      {
+        retirements: [
+          { id: autoStale.id, reason: "obsolete PPE debug flag" },
+          { id: explicitKeep.id, reason: "must not retire explicit" },
+        ],
+      },
+    );
+    expect(compacted.mergedGroups).toBe(0);
+    expect(compacted.retiredCount).toBe(1);
+    expect(store.getCatalogEntry(autoStale.id)?.status).toBe("expired");
+    expect(store.getCatalogEntry(explicitKeep.id)?.status).toBe("active");
+    expect(store.getCatalogEntry(hostMemId)?.status).toBe("active");
+
+    // 3. Scheduler persists first-run nextDueAt across restart
+    const runner1 = new MemoryScheduleRunner({ service, getPaseo: () => undefined });
+    runner1.syncSchedules([
+      {
+        id: "sched-weekly",
+        name: "Weekly compact",
+        enabled: true,
+        kind: "agent-compact",
+        intervalHours: 168,
+        provider: "auto",
+        model: "",
+      },
+    ]);
+    await service.enqueueWrite(() => undefined);
+    const persistedDue1 = store.getScheduleNextDueAt()["sched-weekly"];
+    expect(typeof persistedDue1).toBe("string");
+    runner1.stop();
+
+    const runner2 = new MemoryScheduleRunner({ service, getPaseo: () => undefined });
+    runner2.syncSchedules([
+      {
+        id: "sched-weekly",
+        name: "Weekly compact",
+        enabled: true,
+        kind: "agent-compact",
+        intervalHours: 168,
+        provider: "auto",
+        model: "",
+      },
+    ]);
+    await service.enqueueWrite(() => undefined);
+    expect(store.getScheduleNextDueAt()["sched-weekly"]).toBe(persistedDue1);
+    runner2.stop();
+
+    // 4. Total document enforces maxChars and omits source_agents UUID bloat
+    const state = service.getState();
+    const doc = buildMemoryTotalDocument({
+      agentId: "agent-host",
+      totalDocumentPath: path.join(dir, "agent-indexes", "agent-host--test.md"),
+      memoryRoot: dir,
+      enabled: true,
+      scopes: [{ type: "global" }],
+      summaryPath: state.summaryPath,
+      details: state.details.filter((d) => d.status === "active"),
+      maxChars: 1_200,
+    });
+    expect(doc).not.toContain("source_agents:");
+    expect(doc).toContain("host_only: true");
+    expect(doc.length).toBeLessThanOrEqual(1_200);
   });
 });

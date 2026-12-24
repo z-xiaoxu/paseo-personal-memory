@@ -13,7 +13,7 @@ Memory lifecycle management combines real-time organization with configurable pe
 - Real-time inline stewardship: primary agents proactively call `memory_save` and `memory_feedback` during normal turns (with a zero-cost local explicit-request fallback), incurring zero extra background sessions per turn.
 - Periodic scheduled LRU & compaction: supports multiple independent scheduled tasks in plugin settings. Tasks can perform local multi-dimensional weighted-LRU eviction (scoring recency of last query/read, cumulative query frequency, origin, feedback, and importance against an active capacity cap) plus physical disk garbage collection of stale inactive files and orphan agent indexes, or run scheduled deduplication/compaction using any user-selected Paseo agent provider and model.
 
-Subagents and background helpers skip automatic turn extraction and share discoveries explicitly by calling `memory_save`. When a workspace is archived, high-value decisions, helpful notes, and high-importance entries (`importance >= 0.8`) can be promoted to project scope while temporary collaboration notes expire automatically.
+Subagents and background helpers skip automatic turn extraction and share discoveries explicitly by calling `memory_save`. When a workspace is archived, helpful notes and high-importance entries (`importance >= 0.85`) can be promoted to project scope while temporary collaboration notes expire automatically.
 
 ## Setup
 
