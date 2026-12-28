@@ -139,6 +139,7 @@ function resolveStrictRequestedScope(
   scopeType: z.infer<typeof MemoryScopeTypeSchema> | undefined,
   category: z.infer<typeof MemoryCategorySchema>,
   ctx: AgentContextInput,
+  enabledScopes: readonly MemoryScope[],
 ): MemoryScope {
   if (scopeType) {
     if (scopeType === "global") return { type: "global" };
@@ -163,11 +164,20 @@ function resolveStrictRequestedScope(
   if (category === "preference") {
     return { type: "global" };
   }
-  if (ctx.workspaceId) {
-    return { type: "workspace", id: ctx.workspaceId };
+  const enabledProject = enabledScopes.find((scope) => scope.type === "project");
+  if (enabledProject) {
+    return enabledProject;
   }
+  const enabledWorkspace = enabledScopes.find((scope) => scope.type === "workspace");
+  if (enabledWorkspace) {
+    return enabledWorkspace;
+  }
+  // Never widen repo-bound saves to global when project/workspace exist on the agent but are disabled by policy.
   if (ctx.projectId) {
     return { type: "project", id: ctx.projectId };
+  }
+  if (ctx.workspaceId) {
+    return { type: "workspace", id: ctx.workspaceId };
   }
   return { type: "global" };
 }
@@ -582,7 +592,12 @@ export function createMemoryAgentTools(
                 );
               }
 
-              let scope = resolveStrictRequestedScope(input.scope, category, ctx);
+              let scope = resolveStrictRequestedScope(
+                input.scope,
+                category,
+                ctx,
+                preResolved.scopes,
+              );
               if (scope.type === "workspace" && scope.id && paseo?.workspaces?.ref) {
                 const verifiedWorkspaceId = scope.id;
                 const wsSnap =
@@ -625,7 +640,12 @@ export function createMemoryAgentTools(
                       : `Cannot save memory while agent memory mode is "${preResolved.mode}".`,
                   );
                 }
-                scope = resolveStrictRequestedScope(input.scope, category, ctx);
+                scope = resolveStrictRequestedScope(
+                  input.scope,
+                  category,
+                  ctx,
+                  preResolved.scopes,
+                );
                 if (scope.type !== "workspace" || scope.id !== verifiedWorkspaceId) {
                   throw new Error("Target workspace changed concurrently; retry save.");
                 }

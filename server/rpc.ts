@@ -494,6 +494,7 @@ export function registerMemoryRpcs(options: {
     const matches = retrieveRelevantMemoryMatches(trimmed, details, {
       limit: 50,
       maxCandidates: 100,
+      currentHostId: state.hostId,
     });
     return { items: matches.map((m) => m.detail) };
   });

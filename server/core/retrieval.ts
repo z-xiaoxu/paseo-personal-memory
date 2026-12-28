@@ -42,14 +42,38 @@ export interface MemoryRetrievalOptions {
   limit: number;
   maxCandidates?: number;
   scopes?: readonly MemoryScope[];
+  currentHostId?: string;
   now?: number;
   includeBaseline?: boolean;
+  pruneTail?: boolean;
 }
 
 const SPECIAL_TECH_TOKENS = /(?:c\+\+|c#|f#|\.net|node\.js|next\.js|vue\.js|react\.js)/giu;
 
 function normalizePhraseText(value: string): string {
   return value.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+function isAsciiIdentChar(ch: string): boolean {
+  return ch.length > 0 && /[a-z0-9_-]/u.test(ch);
+}
+
+function queryMentionsHostId(normalizedQuery: string, hostId: string): boolean {
+  const needle = normalizePhraseText(hostId);
+  if (!needle) return false;
+  let fromIndex = 0;
+  while (fromIndex <= normalizedQuery.length - needle.length) {
+    const idx = normalizedQuery.indexOf(needle, fromIndex);
+    if (idx < 0) return false;
+    const before = idx > 0 ? normalizedQuery[idx - 1]! : "";
+    const after =
+      idx + needle.length < normalizedQuery.length ? normalizedQuery[idx + needle.length]! : "";
+    if (!isAsciiIdentChar(before) && !isAsciiIdentChar(after)) {
+      return true;
+    }
+    fromIndex = idx + 1;
+  }
+  return false;
 }
 
 export function tokenizeMemoryText(value: string): string[] {
@@ -224,6 +248,7 @@ export function retrieveRelevantMemoryMatches(
   }
 
   const normalizedQuery = normalizePhraseText(query);
+  const currentHostId = options.currentHostId?.trim();
   const queryTokens = Array.from(new Set(tokenizeMemoryText(query)));
   const isSingleCharQuery = queryTokens.length === 0 && normalizedQuery.length === 1;
   const docs = activeDetails.map(createDocument);
@@ -247,7 +272,15 @@ export function retrieveRelevantMemoryMatches(
     totalQueryWeight += Math.max(0.1, tokenIdf(token));
   }
 
-  const matches: MemoryRetrievalMatch[] = [];
+  const mentionedHosts = new Set<string>();
+  for (const doc of docs) {
+    const boundHost = doc.detail.appliesToHostId;
+    if (boundHost && queryMentionsHostId(normalizedQuery, boundHost)) {
+      mentionedHosts.add(boundHost);
+    }
+  }
+
+  const matches: Array<MemoryRetrievalMatch & { coverage: number; exactPhraseMatch: boolean }> = [];
   for (const doc of docs) {
     let lexicalScore = 0;
     let matchedQueryWeight = 0;
@@ -301,13 +334,20 @@ export function retrieveRelevantMemoryMatches(
 
     // Exact phrase boost when full query appears verbatim in title/keywords/content
     let phraseBoost = 1.0;
+    let exactPhraseMatch = false;
     if (normalizedQuery.length >= 2) {
       const titleNorm = normalizePhraseText(doc.detail.title);
+      const keywordsNorm = doc.detail.keywords.map(normalizePhraseText);
       const contentNorm = normalizePhraseText(doc.detail.content);
       if (titleNorm.includes(normalizedQuery)) {
         phraseBoost = 1.25;
+        exactPhraseMatch = true;
+      } else if (keywordsNorm.some((kw) => kw.includes(normalizedQuery))) {
+        phraseBoost = 1.18;
+        exactPhraseMatch = true;
       } else if (contentNorm.includes(normalizedQuery)) {
         phraseBoost = 1.12;
+        exactPhraseMatch = true;
       }
     }
 
@@ -317,6 +357,14 @@ export function retrieveRelevantMemoryMatches(
       (doc.detail.unhelpfulCount ?? 0) > (doc.detail.helpfulCount ?? 0) ? 0.5 : 1.0;
     const importanceBoost = 0.7 + 0.3 * (doc.detail.importance ?? 0.5);
     const originBoost = doc.detail.origin === "explicit" ? 1.1 : 1.0;
+    let hostAffinity = 1.0;
+    if (doc.detail.appliesToHostId) {
+      if (mentionedHosts.size > 0) {
+        hostAffinity = mentionedHosts.has(doc.detail.appliesToHostId) ? 1.25 : 0.85;
+      } else if (currentHostId) {
+        hostAffinity = doc.detail.appliesToHostId === currentHostId ? 1.15 : 0.85;
+      }
+    }
     const baseScore = lexicalScore > 0 ? lexicalScore * (0.25 + 0.75 * coverage) * phraseBoost : 0.05;
     const score =
       baseScore *
@@ -324,7 +372,8 @@ export function retrieveRelevantMemoryMatches(
       (0.6 + 0.4 * feedback) *
       negativePenalty *
       importanceBoost *
-      originBoost;
+      originBoost *
+      hostAffinity;
 
     const reasons: string[] = [];
     if (matchedTitle.length > 0) reasons.push(`title:${matchedTitle.slice(0, 3).join(",")}`);
@@ -333,7 +382,7 @@ export function retrieveRelevantMemoryMatches(
     if (matchedContent.length > 0) reasons.push(`content:${matchedContent.slice(0, 3).join(",")}`);
     if (reasons.length === 0) reasons.push("baseline");
 
-    matches.push({ detail: doc.detail, score, reasons });
+    matches.push({ detail: doc.detail, score, reasons, coverage, exactPhraseMatch });
   }
 
   matches.sort((a, b) => {
@@ -341,6 +390,20 @@ export function retrieveRelevantMemoryMatches(
     return b.detail.updatedAt.localeCompare(a.detail.updatedAt);
   });
 
-  const maxCandidates = options.maxCandidates ?? matches.length;
-  return matches.slice(0, Math.min(options.limit, maxCandidates));
+  // Conservative relative tail pruning: always keep top-1, exact phrase matches, and
+  // high-coverage hits, while trimming weak partial-overlap tail noise far below top-1.
+  const shouldPruneTail =
+    options.pruneTail !== false && !options.includeBaseline && matches.length > 1;
+  const filtered = shouldPruneTail
+    ? matches.filter((m, idx) => {
+        if (idx === 0 || m.exactPhraseMatch) return true;
+        const topScore = matches[0]!.score;
+        return m.score >= topScore * 0.25 || m.coverage >= 0.5;
+      })
+    : matches;
+
+  const maxCandidates = options.maxCandidates ?? filtered.length;
+  return filtered
+    .slice(0, Math.min(options.limit, maxCandidates))
+    .map(({ detail, score, reasons }) => ({ detail, score, reasons }));
 }

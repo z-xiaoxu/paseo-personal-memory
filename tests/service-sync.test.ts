@@ -62,7 +62,17 @@ describe("MemoryService: two-hop index, async extraction, and local snapshot mer
     expect(indexMd).toContain("全局编码偏好");
     expect(indexMd).toContain("项目 A 规范");
     expect(indexMd).not.toContain("项目 B 机密规范");
-    expect(indexMd).toContain("relative_path:");
+    expect(indexMd).toContain('path: "../details/');
+    expect(indexMd).not.toContain("Global memory overview");
+
+    service.update({ summary: "长期个人总览" });
+    const withSummaryMd = readFileSync(prepared.indexPath, "utf8");
+    expect(withSummaryMd).toContain("Global memory overview");
+    expect(withSummaryMd).toContain("relative_path:");
+
+    service.update({ summary: "" });
+    const clearedSummaryMd = readFileSync(prepared.indexPath, "utf8");
+    expect(clearedSummaryMd).not.toContain("Global memory overview");
 
     const extracted = await service.enqueueTurnExtraction({
       agent: { agentId: "codex-1", projectId: "proj-a" },

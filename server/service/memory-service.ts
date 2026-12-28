@@ -1118,6 +1118,27 @@ export class MemoryService {
     });
   }
 
+  private buildAgentSystemPrompt(
+    agent: AgentContextInput,
+    state: MemoryState,
+    context: ResolvedAgentMemoryContext,
+  ): string {
+    const settings = normalizeMemorySettings(state.settings);
+    const hasSummary =
+      context.scopes.some((scope) => scope.type === "global") &&
+      state.summary.trim().length > 0;
+    return this.agentIndex.systemPromptForAgent(agent.agentId, {
+      projectId: agent.projectId,
+      workspaceId: agent.workspaceId,
+      currentHostId: state.hostId,
+      isSubagent: agent.isSubagent,
+      encryptedAtRest: settings.encryptAtRest,
+      readOnly: context.mode === "read-only",
+      proactiveStewardship: settings.autoExtract,
+      hasSummary,
+    });
+  }
+
   systemPromptForAgent(
     agentId: string,
     options?: {
@@ -1127,14 +1148,14 @@ export class MemoryService {
     },
   ): string {
     const state = this.store.getState();
-    return this.agentIndex.systemPromptForAgent(agentId, {
+    const agent: AgentContextInput = {
+      agentId,
       projectId: options?.projectId,
       workspaceId: options?.workspaceId,
-      currentHostId: state.hostId,
       isSubagent: options?.isSubagent,
-      encryptedAtRest: state.settings.encryptAtRest,
-      proactiveStewardship: state.settings.autoExtract,
-    });
+    };
+    const context = this.resolveAgentContext(agent, state);
+    return this.buildAgentSystemPrompt(agent, state, context);
   }
 
   resolveAgentContext(
@@ -1202,14 +1223,7 @@ export class MemoryService {
     if (context.mode === "read-only") {
       return {
         indexPath,
-        systemPrompt: this.agentIndex.systemPromptForAgent(agent.agentId, {
-          projectId: agent.projectId,
-          workspaceId: agent.workspaceId,
-          currentHostId: state.hostId,
-          isSubagent: agent.isSubagent,
-          encryptedAtRest: settings.encryptAtRest,
-          readOnly: true,
-        }),
+        systemPrompt: this.buildAgentSystemPrompt(agent, state, context),
         context,
       };
     }
@@ -1243,14 +1257,7 @@ export class MemoryService {
 
     return {
       indexPath,
-      systemPrompt: this.agentIndex.systemPromptForAgent(agent.agentId, {
-        projectId: agent.projectId,
-        workspaceId: agent.workspaceId,
-        currentHostId: state.hostId,
-        isSubagent: agent.isSubagent,
-        encryptedAtRest: settings.encryptAtRest,
-        proactiveStewardship: settings.autoExtract,
-      }),
+      systemPrompt: this.buildAgentSystemPrompt(agent, state, context),
       context,
     };
   }
@@ -1281,14 +1288,7 @@ export class MemoryService {
     if (context.mode === "read-only") {
       return {
         indexPath,
-        systemPrompt: this.agentIndex.systemPromptForAgent(agent.agentId, {
-          projectId: agent.projectId,
-          workspaceId: agent.workspaceId,
-          currentHostId: state.hostId,
-          isSubagent: agent.isSubagent,
-          encryptedAtRest: settings.encryptAtRest,
-          readOnly: true,
-        }),
+        systemPrompt: this.buildAgentSystemPrompt(agent, state, context),
         context,
       };
     }
@@ -1325,14 +1325,7 @@ export class MemoryService {
 
     return {
       indexPath,
-      systemPrompt: this.agentIndex.systemPromptForAgent(agent.agentId, {
-        projectId: agent.projectId,
-        workspaceId: agent.workspaceId,
-        currentHostId: state.hostId,
-        isSubagent: agent.isSubagent,
-        encryptedAtRest: settings.encryptAtRest,
-        proactiveStewardship: settings.autoExtract,
-      }),
+      systemPrompt: this.buildAgentSystemPrompt(agent, state, context),
       context,
     };
   }
@@ -1479,6 +1472,7 @@ export class MemoryService {
       limit: options?.limit ?? state.settings.maxRetrievedDetails,
       maxCandidates: state.settings.maxCandidates,
       scopes: targetScopes,
+      currentHostId: state.hostId,
       includeBaseline: options?.includeBaseline,
     });
   }
@@ -1709,6 +1703,8 @@ export class MemoryService {
         limit: 6,
         maxCandidates: initialSettings.maxCandidates,
         scopes: initialContext.scopes,
+        currentHostId: initialState.hostId,
+        pruneTail: false,
       },
     ).map((m) => m.detail);
     const allowedRelatedById = new Map(related.map((m) => [m.id, m]));

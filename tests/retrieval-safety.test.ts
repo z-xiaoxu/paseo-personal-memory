@@ -9,7 +9,10 @@ import {
   retrieveRelevantMemoryMatches,
 } from "../server/core/retrieval";
 import { computeMemoryRetentionScore } from "../server/core/model";
-import { buildMemoryTotalDocument } from "../server/core/total-document";
+import {
+  buildMemoryTotalDocument,
+  buildMemoryTotalSystemPrompt,
+} from "../server/core/total-document";
 import {
   isSafeMemoryContent,
   parseLocalLoopbackEndpoint,
@@ -48,6 +51,7 @@ function makeDetail(partial: Partial<MemoryDetail>): MemoryDetail {
     unhelpfulCount: partial.unhelpfulCount ?? 0,
     lastUsedAt: null,
     sensitive: false,
+    appliesToHostId: partial.appliesToHostId,
     encrypted: false,
   };
 }
@@ -286,5 +290,201 @@ describe("Safety, Loopback Validation, Policy, and Lexical Retrieval (pure in-me
       details: many,
     });
     expect(totalDoc).toContain("Showing top 40 highest-value active memories; 15 more active entries are omitted");
+  });
+
+  it("prefers current host affinity without hiding remote hosts, prunes weak tail noise, and omits empty summary hints", () => {
+    const now = Date.parse("2026-12-28T00:00:00.000Z");
+    const ts = new Date(now).toISOString();
+
+    const hostDetails = [
+      makeDetail({
+        id: "mac-gh",
+        title: "Mac 官方 GitHub CLI 路径",
+        keywords: ["gh", "github-cli"],
+        content: "官方 GitHub CLI 位于 /opt/homebrew/bin/gh。",
+        appliesToHostId: "host-mac",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      makeDetail({
+        id: "devbox-gh",
+        title: "Linux DevBox 官方 GitHub CLI 路径",
+        keywords: ["gh", "github-cli"],
+        content: "官方 GitHub CLI 位于 ~/.local/bin/gh。",
+        appliesToHostId: "host-devbox",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+    ];
+
+    const onDevbox = retrieveRelevantMemoryMatches("官方 GitHub CLI 路径", hostDetails, {
+      limit: 5,
+      currentHostId: "host-devbox",
+      now,
+    });
+    expect(onDevbox.map((m) => m.detail.id)).toEqual(["devbox-gh", "mac-gh"]);
+
+    // Explicitly querying another host's ID overrides default current-host affinity
+    // even when tokenizer drops 1-char suffixes (host-a vs host-b) and avoids prefix false matches (host-1 vs host-10)
+    const collidingHostDetails = [
+      makeDetail({
+        id: "host-a-gh",
+        title: "GitHub CLI 路径",
+        keywords: ["gh"],
+        content: "官方 gh 路径说明。",
+        appliesToHostId: "host-a",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      makeDetail({
+        id: "host-b-gh",
+        title: "GitHub CLI 路径",
+        keywords: ["gh"],
+        content: "官方 gh 路径说明。",
+        appliesToHostId: "host-b",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      makeDetail({
+        id: "host-1-gh",
+        title: "GitHub CLI 路径",
+        keywords: ["gh"],
+        content: "官方 gh 路径说明。",
+        appliesToHostId: "host-1",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      makeDetail({
+        id: "host-10-gh",
+        title: "GitHub CLI 路径",
+        keywords: ["gh"],
+        content: "官方 gh 路径说明。",
+        appliesToHostId: "host-10",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+    ];
+    const explicitHostB = retrieveRelevantMemoryMatches("host-b gh", collidingHostDetails, {
+      limit: 5,
+      currentHostId: "host-a",
+      now,
+    });
+    expect(explicitHostB[0]!.detail.id).toBe("host-b-gh");
+
+    const explicitHost10 = retrieveRelevantMemoryMatches("host-10 gh", collidingHostDetails, {
+      limit: 5,
+      currentHostId: "host-1",
+      now,
+    });
+    expect(explicitHost10[0]!.detail.id).toBe("host-10-gh");
+
+    // Exact Chinese phrase inside a longer sentence is NEVER pruned even with low weighted coverage
+    const exactPhraseDetails = [
+      makeDetail({
+        id: "refund-title",
+        title: "退款超时",
+        content: "相关说明",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      makeDetail({
+        id: "refund-body",
+        title: "支付规则",
+        content: "处理退款超时规则",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+    ];
+    const exactPhraseHits = retrieveRelevantMemoryMatches("退款超时", exactPhraseDetails, {
+      limit: 5,
+      now,
+    });
+    expect(exactPhraseHits.map((m) => m.detail.id)).toEqual(["refund-title", "refund-body"]);
+
+    // Multi-term query prunes low-coverage weak tail noise far below top-1
+    const noisyDetails = [
+      makeDetail({
+        id: "tcc-json",
+        title: "TCC JSON 配置必须格式化",
+        keywords: ["TCC", "JSON", "格式化"],
+        content: "在字节 TCC 配置中心创建或更新 JSON 配置时必须格式化输出，2 空格缩进换行。",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      makeDetail({
+        id: "noise-doc",
+        title: "飞书提测文档模板",
+        keywords: ["提测文档", "模板"],
+        content: "标题格式固定，正文用分点短句描述，不要写长段落。",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      makeDetail({
+        id: "noise-build",
+        title: "本地编译限制",
+        keywords: ["编译", "CI"],
+        content: "改完代码默认只做轻量格式检查，编译交给远端流水线。",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+    ];
+    const pruned = retrieveRelevantMemoryMatches("TCC JSON 格式化", noisyDetails, {
+      limit: 5,
+      now,
+    });
+    expect(pruned.map((m) => m.detail.id)).toEqual(["tcc-json"]);
+
+    // Opting out of tail pruning preserves weaker candidates (used by turn extraction)
+    const unpruned = retrieveRelevantMemoryMatches("TCC JSON 格式化", noisyDetails, {
+      limit: 5,
+      pruneTail: false,
+      now,
+    });
+    expect(unpruned.length).toBeGreaterThan(1);
+
+    // Single-term query preserves full-coverage content hits even when lower scored than top-1
+    const singleTermDetails = [
+      makeDetail({
+        id: "paseo-top",
+        title: "Paseo 插件配置",
+        keywords: ["paseo"],
+        content: "Paseo 插件管理与重载方式。",
+        origin: "explicit",
+        importance: 1,
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      makeDetail({
+        id: "paseo-old",
+        title: "开发机环境记录",
+        content: "这台机器上也装了 paseo 客户端。",
+        origin: "automatic",
+        importance: 0.2,
+        createdAt: new Date(now - 200 * 86_400_000).toISOString(),
+        updatedAt: new Date(now - 200 * 86_400_000).toISOString(),
+      }),
+    ];
+    const singleHits = retrieveRelevantMemoryMatches("paseo", singleTermDetails, {
+      limit: 5,
+      now,
+    });
+    expect(singleHits.map((m) => m.detail.id)).toEqual(["paseo-top", "paseo-old"]);
+
+    // Empty summary omits `id: "summary"` hint in read-only and encrypted prompts
+    const roNoSummary = buildMemoryTotalSystemPrompt("/tmp/pmem/agent-indexes/a--1.md", {
+      readOnly: true,
+      hasSummary: false,
+    });
+    expect(roNoSummary).not.toContain('id: "summary"');
+    const encNoSummary = buildMemoryTotalSystemPrompt("/tmp/pmem/agent-indexes/a--1.md", {
+      encryptedAtRest: true,
+      hasSummary: false,
+    });
+    expect(encNoSummary).not.toContain('id: "summary"');
+    const encWithSummary = buildMemoryTotalSystemPrompt("/tmp/pmem/agent-indexes/a--1.md", {
+      encryptedAtRest: true,
+      hasSummary: true,
+    });
+    expect(encWithSummary).toContain('id: "summary"');
   });
 });
