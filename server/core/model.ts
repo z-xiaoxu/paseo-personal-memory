@@ -3,7 +3,7 @@ import type { MemoryDetail, MemoryScope, MemorySettings, MemoryStatus } from "..
 export const DEFAULT_MEMORY_SETTINGS: MemorySettings = {
   enabled: true,
   autoExtract: true,
-  maxInjectedChars: 8_000,
+  maxInjectedChars: 12_000,
   maxRetrievedDetails: 3,
   autoConsolidate: true,
   showSources: true,

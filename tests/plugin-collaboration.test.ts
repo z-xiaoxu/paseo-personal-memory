@@ -2676,20 +2676,171 @@ describe("Paseo multi-agent shared memory plugin & Round 1/2 security regression
     expect(store.getScheduleNextDueAt()["sched-weekly"]).toBe(persistedDue1);
     runner2.stop();
 
-    // 4. Total document enforces maxChars and omits source_agents UUID bloat
+    // 4. Total document renders host_only metadata without source_agents bloat and enforces maxChars
     const state = service.getState();
-    const doc = buildMemoryTotalDocument({
+    const activeDetails = state.details.filter((d) => d.status === "active");
+    const fullDoc = buildMemoryTotalDocument({
+      agentId: "agent-host",
+      totalDocumentPath: path.join(dir, "agent-indexes", "agent-host--test.md"),
+      memoryRoot: dir,
+      enabled: true,
+      scopes: [{ type: "global" }],
+      details: activeDetails,
+    });
+    expect(fullDoc).not.toContain("source_agents:");
+    expect(fullDoc).toContain("host_only: true");
+
+    const budgetedDoc = buildMemoryTotalDocument({
       agentId: "agent-host",
       totalDocumentPath: path.join(dir, "agent-indexes", "agent-host--test.md"),
       memoryRoot: dir,
       enabled: true,
       scopes: [{ type: "global" }],
       summaryPath: state.summaryPath,
-      details: state.details.filter((d) => d.status === "active"),
+      details: activeDetails,
       maxChars: 1_200,
     });
-    expect(doc).not.toContain("source_agents:");
-    expect(doc).toContain("host_only: true");
-    expect(doc.length).toBeLessThanOrEqual(1_200);
+    expect(budgetedDoc.length).toBeLessThanOrEqual(1_200);
+  });
+
+  it("defaults memory_save scope by policy-enabled project/workspace order and hides summary hints when global is disabled", async () => {
+    const scopeDir = createTempHome("pmem-default-scope-");
+    const scopeSvc = new MemoryService({ store: new MemoryStore({ homeDir: scopeDir }) });
+    const scopeResolver = new WorkspaceProjectResolver();
+    scopeResolver.rememberFromHost("ws-with-proj", "prj-bound");
+    const scopeTools = createMemoryAgentTools(scopeSvc, scopeResolver);
+    const scopeSave = scopeTools.find((t) => t.name === "memory_save")!;
+
+    const makeScopeCtx = (workspaceId: string) => ({
+      agent: {
+        id: `agent-${workspaceId}`,
+        workspaceId,
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/tmp/demo",
+        title: "main",
+        background: false,
+        metadata: { "personal-memory.mode": "on" },
+      },
+      paseo: {} as never,
+      signal: new AbortController().signal,
+    });
+
+    const defaultProj = await scopeSave.execute(
+      {
+        title: "默认落项目作用域",
+        content: "仓库级决策未传 scope 时应优先落到 project。",
+        category: "decision",
+      },
+      makeScopeCtx("ws-with-proj"),
+    );
+    expect(defaultProj.isError).toBeUndefined();
+    expect((defaultProj.structuredContent as { scope: { type: string; id?: string } }).scope).toEqual({
+      type: "project",
+      id: "prj-bound",
+    });
+
+    // When project scope is disabled by policy, omitted scope falls back to enabled workspace,
+    // while explicit scope: "project" is still strictly rejected.
+    scopeSvc.update({
+      scopePolicyUpdates: [
+        {
+          scope: { type: "project", id: "prj-bound" },
+          enabled: false,
+          extractionInstructions: "",
+        },
+      ],
+    });
+    const fallbackEnabledWs = await scopeSave.execute(
+      {
+        title: "项目禁用时回退工作区",
+        content: "项目记忆策略关闭后，省略 scope 应落到可用 workspace。",
+        category: "fact",
+      },
+      makeScopeCtx("ws-with-proj"),
+    );
+    expect(fallbackEnabledWs.isError).toBeUndefined();
+    expect(
+      (fallbackEnabledWs.structuredContent as { scope: { type: string; id?: string } }).scope,
+    ).toEqual({
+      type: "workspace",
+      id: "ws-with-proj",
+    });
+
+    const rejectedExplicitProj = await scopeSave.execute(
+      {
+        title: "显式指定已禁用项目",
+        content: "显式请求被禁用作用域必须拒绝。",
+        category: "fact",
+        scope: "project",
+      },
+      makeScopeCtx("ws-with-proj"),
+    );
+    expect(rejectedExplicitProj.isError).toBe(true);
+
+    // When both project and workspace are disabled, non-preference save MUST NOT widen to global.
+    scopeSvc.update({
+      scopePolicyUpdates: [
+        {
+          scope: { type: "workspace", id: "ws-with-proj" },
+          enabled: false,
+          extractionInstructions: "",
+        },
+      ],
+    });
+    const rejectedBothDisabled = await scopeSave.execute(
+      {
+        title: "双禁用不得泄露全局",
+        content: "仓库记忆不应静默降级写入全局。",
+        category: "fact",
+      },
+      makeScopeCtx("ws-with-proj"),
+    );
+    expect(rejectedBothDisabled.isError).toBe(true);
+
+    const fallbackWs = await scopeSave.execute(
+      {
+        title: "无项目时回退工作区",
+        content: "未绑定 Paseo 项目时回退到 workspace。",
+        category: "fact",
+      },
+      makeScopeCtx("ws-no-proj"),
+    );
+    expect(fallbackWs.isError).toBeUndefined();
+    expect((fallbackWs.structuredContent as { scope: { type: string; id?: string } }).scope).toEqual({
+      type: "workspace",
+      id: "ws-no-proj",
+    });
+
+    const prefGlobal = await scopeSave.execute(
+      {
+        title: "偏好仍默认全局",
+        content: "回复简洁分点。",
+        category: "preference",
+      },
+      makeScopeCtx("ws-with-proj"),
+    );
+    expect(prefGlobal.isError).toBeUndefined();
+    expect((prefGlobal.structuredContent as { scope: { type: string } }).scope).toEqual({
+      type: "global",
+    });
+
+    // When global scope is disabled by policy, read-only prompt must NOT hint `id: "summary"` even if summary is non-empty.
+    scopeSvc.update({
+      summary: "非空个人说明书",
+      scopePolicyUpdates: [
+        {
+          scope: { type: "global" },
+          enabled: false,
+          extractionInstructions: "",
+        },
+      ],
+    });
+    const roNoGlobal = scopeSvc.refreshAgentIndex({
+      agentId: "agent-no-global",
+      workspaceId: "ws-no-proj",
+      modeOverride: "read-only",
+    });
+    expect(roNoGlobal.systemPrompt).not.toContain('id: "summary"');
   });
 });

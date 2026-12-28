@@ -137,6 +137,7 @@ export class MemoryAgentIndex {
       readOnly?: boolean;
       isSubagent?: boolean;
       proactiveStewardship?: boolean;
+      hasSummary?: boolean;
     },
   ): string {
     return buildMemoryTotalSystemPrompt(
@@ -181,7 +182,9 @@ export class MemoryAgentIndex {
         )
       : [];
     const includeSummary =
-      fresh.enabled && fresh.scopes.some((scope) => scope.type === "global");
+      fresh.enabled &&
+      fresh.scopes.some((scope) => scope.type === "global") &&
+      fresh.state.summary.trim().length > 0;
     const content = buildMemoryTotalDocument({
       agentId: input.agentId,
       currentHostId: fresh.state.hostId,
