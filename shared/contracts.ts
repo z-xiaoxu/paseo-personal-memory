@@ -186,7 +186,7 @@ export const searchMemoriesRpc = defineRpc({
   input: z.object({
     query: z.string(),
     scopeType: z.enum(["all", "global", "project", "workspace", "assistant"]).default("all"),
-    category: z.union([z.literal("all"), MemoryCategorySchema]).default("all"),
+    category: z.union([z.literal("all"), z.literal("knowledge"), MemoryCategorySchema]).default("all"),
     includeInactive: z.boolean().default(false),
   }),
   output: z.object({

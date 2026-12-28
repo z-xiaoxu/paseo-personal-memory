@@ -268,6 +268,7 @@ export function WorkspaceMemoryPanel({
             <MemoryCard
               key={detail.id}
               detail={detail}
+              scopeName={workspace?.name}
               theme={theme}
               compact={layout.compact}
               canPromoteToProject={Boolean(projectId)}
@@ -315,6 +316,7 @@ export function WorkspaceMemoryPanel({
             <MemoryCard
               key={detail.id}
               detail={detail}
+              scopeName={workspace?.projectDisplayName}
               theme={theme}
               compact={layout.compact}
               onEdit={(item) => {

@@ -29,6 +29,21 @@ export const MemoryCategorySchema = z.enum([
 ]);
 export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
 
+// The UI groups existing categories without changing storage, extraction or sync.
+export const MEMORY_KINDS = ["preference", "knowledge", "procedure", "decision"] as const;
+export type MemoryKind = (typeof MEMORY_KINDS)[number];
+
+export function memoryKind(category: MemoryCategory): MemoryKind {
+  return category === "fact" || category === "project" || category === "other"
+    ? "knowledge"
+    : category;
+}
+
+export function categoryForKind(kind: MemoryKind, original?: MemoryCategory): MemoryCategory {
+  if (kind !== "knowledge") return kind;
+  return original && memoryKind(original) === kind ? original : "fact";
+}
+
 export const MemoryOriginSchema = z.enum(["automatic", "explicit"]);
 export type MemoryOrigin = z.infer<typeof MemoryOriginSchema>;
 

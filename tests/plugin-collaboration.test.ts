@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import type { RpcInput } from "@getpaseo/plugin";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { ENCRYPTED_PREFIX } from "../server/core/crypto";
@@ -26,6 +27,8 @@ import {
 import { MemoryService } from "../server/service/memory-service";
 import { MemoryScheduleRunner } from "../server/service/scheduler";
 import { createMemoryAgentTools } from "../server/tools";
+import { searchMemoriesRpc } from "../shared/contracts";
+import { categoryForKind, memoryKind, MemoryCategorySchema } from "../shared/memory-types";
 import {
   DEFAULT_HOST_SYNC_SETTINGS,
   DEFAULT_MEMORY_SCHEDULES,
@@ -46,6 +49,67 @@ afterEach(() => {
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
+});
+
+describe("Memory screen filters", () => {
+  it("preserves the stored category when editing any entry without changing its displayed type", () => {
+    for (const category of MemoryCategorySchema.options) {
+      expect(categoryForKind(memoryKind(category), category)).toBe(category);
+    }
+    expect(categoryForKind("knowledge")).toBe("fact");
+    expect(categoryForKind("knowledge", "decision")).toBe("fact");
+    expect(categoryForKind("procedure", "project")).toBe("procedure");
+  });
+
+  it("filters knowledge independently of scope and history, keeping raw category searches exact", async () => {
+    const store = new MemoryStore({ homeDir: createTempHome() });
+    const project = { type: "project", id: "prj_example" } as const;
+    for (const category of ["fact", "project", "other", "procedure"] as const) {
+      store.update({
+        createDetail: {
+          title: category,
+          content: "release notes",
+          category,
+          scope: category === "fact" ? { type: "global" } : project,
+        },
+      });
+    }
+    store.update({
+      createDetail: {
+        title: "old",
+        content: "release notes",
+        scope: project,
+        category: "fact",
+        validUntil: "2000-01-01T00:00:00.000Z",
+      },
+    });
+
+    const handlers = new Map<string, (input: unknown) => Promise<unknown>>();
+    registerMemoryRpcs({
+      server: {
+        handle(contract: { name: string }, fn: (input: unknown) => Promise<unknown>) {
+          handlers.set(contract.name, fn);
+        },
+      } as never,
+      service: new MemoryService({ store }),
+      projectResolver: new WorkspaceProjectResolver(),
+      broadcaster: createChangeBroadcaster(),
+      getSettings: () => PersonalMemorySettingsSchema.parse({}),
+    });
+    const search = async (filters: Partial<RpcInput<typeof searchMemoriesRpc>>) => {
+      const input = searchMemoriesRpc.input.parse({ query: "", category: "knowledge", ...filters });
+      const result = await handlers.get(searchMemoriesRpc.name)!(input);
+      return searchMemoriesRpc.output.parse(result).items;
+    };
+
+    expect((await search({})).map((d) => d.category).sort()).toEqual(["fact", "other", "project"]);
+    const projectMatches = await search({ scopeType: "project", query: "release" });
+    expect(projectMatches.map((d) => d.category).sort()).toEqual(["other", "project"]);
+    expect((await search({ category: "fact" })).map((d) => d.title)).toEqual(["fact"]);
+    const history = await search({ scopeType: "project", includeInactive: true, query: "release" });
+    expect(history).toHaveLength(3);
+    expect(history.find((d) => d.title === "old")?.status).toBe("expired");
+  });
 });
 
 describe("Paseo multi-agent shared memory plugin & Round 1/2 security regressions", () => {

@@ -89,7 +89,7 @@ paseo plugin update personal-memory
    ```bash
    paseo plugin install npm:@your-org/paseo-personal-memory
    # 或指定版本
-   paseo plugin install npm:@your-org/paseo-personal-memory@0.2.0
+   paseo plugin install npm:@your-org/paseo-personal-memory@0.2.2
    ```
 
 ### 方式三：通过源码目录直接安装（适合离线 / 内网 / 本地二次开发）
@@ -101,7 +101,7 @@ git clone <your-repo-url> /path/to/paseo-personal-memory
 paseo plugin install /path/to/paseo-personal-memory
 ```
 
-> 也可先在打包机执行 `npm pack` 生成 `paseo-personal-memory-0.2.0.tgz` 离线分发，解压后按绝对路径安装。
+> 也可先在打包机执行 `npm pack` 生成 `paseo-personal-memory-0.2.2.tgz` 离线分发，解压后按绝对路径安装。
 
 ### 方式四：提交到 Paseo 官方插件市场（Plugin Registry）
 
@@ -151,11 +151,15 @@ paseo plugin remove personal-memory
 
 | 入口位置 | 用途 |
 | --- | --- |
-| 侧边栏 **Memory** | 全局记忆管理：编辑个人说明书（`summary.md`）、按作用域/分类/关键词搜索、手动新增/编辑/删除、提交反馈与清理过期条目 |
+| 侧边栏 **Memory** | 按作用域和关键词查找记忆，点「筛选」选择偏好、知识、流程或决策，也可以包含历史及过期记忆 |
 | 工作区 **Shared Memory** 面板 | 实时查看当前工作区协作记忆与所属项目记忆，支持一键将高价值工作区记忆晋升为项目记忆 |
 | 对话输入框 **共享记忆模式** 选择器 | 按会话独立切换：`记忆: 开启`（读写 + 自动提取）、`记忆: 只读`（只读零写盘）、`记忆: 关闭`（不加载不写入） |
 | 命令面板（`Cmd+K` / `Ctrl+K`） | 快速打开 `Open Personal Memory` 或 `Open Workspace Shared Memory` |
 | `Settings > Plugins > Personal Memory` | 配置加密开关、自动实时整理、保留周期、归档晋升、时间线提示与多定时整理任务 |
+
+点 **+** 新增记忆，点卡片展开全文、来源、反馈和编辑删除操作。右上角的 **⋯** 可以查看统计、编辑个人说明书和清理过期记忆。
+
+「知识」包含原来的事实、项目和其他条目。只编辑正文或标题会保留原分类，已有记忆无需迁移。
 
 ### 2. 斜杠命令（在 Agent 输入框输入）
 

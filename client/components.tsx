@@ -8,46 +8,43 @@ import {
   useWorkspace,
   useWorkspaces,
 } from "@getpaseo/plugin/client";
-type PluginTheme = PluginHostProps["theme"];
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
-import type {
-  MemoryCategory,
-  MemoryDetail,
-  MemoryFeedbackValue,
-  MemoryScope,
-  MemoryScopeType,
+import { type AccessibilityState, Pressable, Text, View } from "react-native";
+import {
+  categoryForKind,
+  MEMORY_KINDS,
+  memoryKind,
+  type MemoryCategory,
+  type MemoryDetail,
+  type MemoryFeedbackValue,
+  type MemoryKind,
+  type MemoryScope,
+  type MemoryScopeType,
 } from "../shared/memory-types";
 import { memoryTranslations } from "./i18n";
 
-export const MEMORY_CATEGORY_VALUES: readonly MemoryCategory[] = [
-  "preference",
-  "project",
-  "decision",
-  "procedure",
-  "fact",
-  "other",
-];
-
+type PluginTheme = PluginHostProps["theme"];
 type TranslateFn = ReturnType<typeof useTranslation<typeof memoryTranslations.resources.en>>["t"];
 
-export function formatScopeLabel(scope: MemoryScope, t: TranslateFn): string {
+function formatScopeLabel(scope: MemoryScope, t: TranslateFn, name?: string | null): string {
   if (scope.type === "global") return t("scope.global");
-  if (scope.type === "project") return t("scope.projectWithId", { id: scope.id ?? "" });
+  if (scope.type === "project") return t("scope.projectWithId", { id: name ?? scope.id ?? "" });
   if (scope.type === "workspace") {
-    return t("scope.workspaceWithId", { id: (scope.id ?? "").slice(0, 12) });
+    return t("scope.workspaceWithId", { id: name ?? (scope.id ?? "").slice(0, 12) });
   }
   return t("scope.assistantWithId", { id: scope.id ?? "" });
 }
 
-export function formatCategoryLabel(category: MemoryCategory, t: TranslateFn): string {
-  return t(`category.${category}`);
-}
+const scopeIcons = { global: "Globe", project: "Folder", workspace: "Layers", assistant: "User" };
 
 export function ActionButton({
   label,
   icon,
+  iconOnly,
+  compact,
+  trailingIcon,
+  accessibilityState,
   tone = "default",
   disabled,
   theme,
@@ -55,45 +52,48 @@ export function ActionButton({
 }: {
   label: string;
   icon?: string;
-  tone?: "default" | "primary" | "danger";
+  iconOnly?: boolean;
+  compact?: boolean;
+  trailingIcon?: string;
+  accessibilityState?: AccessibilityState;
+  tone?: "default" | "primary" | "danger" | "accent";
   disabled?: boolean;
   theme: PluginTheme;
   onPress: () => void;
 }) {
-  const bg =
-    tone === "primary"
-      ? theme.colors.accent
-      : tone === "danger"
-        ? theme.colors.surface2
-        : theme.colors.surface2;
-  const fg =
-    tone === "primary"
-      ? theme.colors.accentForeground
-      : tone === "danger"
-        ? theme.colors.statusDanger
-        : theme.colors.foreground;
+  const bg = tone === "primary" ? theme.colors.accent : theme.colors.surface2;
+  const fg = {
+    primary: theme.colors.accentForeground,
+    danger: theme.colors.statusDanger,
+    accent: theme.colors.accent,
+    default: theme.colors.foreground,
+  }[tone];
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={accessibilityState}
       disabled={disabled}
       onPress={onPress}
+      hitSlop={compact || iconOnly ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
       style={{
         flexDirection: "row",
         alignItems: "center",
-        gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
+        justifyContent: "center",
+        gap: compact ? 4 : 6,
+        paddingHorizontal: compact ? 8 : 10,
+        paddingVertical: compact ? 8 : 6,
         borderRadius: 8,
         borderWidth: 1,
-        borderColor: tone === "primary" ? theme.colors.accent : theme.colors.border,
+        borderColor: tone === "primary" || tone === "accent" ? theme.colors.accent : theme.colors.border,
         backgroundColor: bg,
         opacity: disabled ? 0.5 : 1,
       }}
     >
-      {icon ? <Icon name={icon} size={14} color={fg} /> : null}
-      <Text style={{ color: fg, fontSize: 12, fontWeight: "600" }}>{label}</Text>
+      {icon ? <Icon name={icon} size={iconOnly ? 18 : 14} color={fg} /> : null}
+      {!iconOnly ? <Text style={{ color: fg, fontSize: 12, fontWeight: "600" }}>{label}</Text> : null}
+      {trailingIcon ? <Icon name={trailingIcon} size={13} color={fg} /> : null}
     </Pressable>
   );
 }
@@ -136,6 +136,7 @@ export function Badge({
 
 export function MemoryCard({
   detail,
+  scopeName,
   theme,
   compact,
   onEdit,
@@ -145,6 +146,7 @@ export function MemoryCard({
   canPromoteToProject,
 }: {
   detail: MemoryDetail;
+  scopeName?: string | null;
   theme: PluginTheme;
   compact: boolean;
   onEdit?: (detail: MemoryDetail) => void;
@@ -154,6 +156,7 @@ export function MemoryCard({
   canPromoteToProject?: boolean;
 }) {
   const { t } = useTranslation(memoryTranslations);
+  const [expanded, setExpanded] = useState(false);
   const statusTone =
     detail.status === "active"
       ? "success"
@@ -174,25 +177,34 @@ export function MemoryCard({
         gap: 8,
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          justifyContent: "space-between",
-          alignItems: "flex-start",
-          gap: 8,
-        }}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded((value) => !value)}
+        style={{ gap: 6 }}
       >
-        <View style={{ flex: 1, gap: 4 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-            {detail.title}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon name={scopeIcons[detail.scope.type]} size={13} color={theme.colors.foregroundMuted} />
+          <Text
+            numberOfLines={expanded ? undefined : 1}
+            style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12 }}
+          >
+            {formatScopeLabel(detail.scope, t, scopeName)}
           </Text>
+          <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "500" }}>
+            {t(`category.${memoryKind(detail.category)}`)}
+          </Text>
+          {detail.status !== "active" ? (
+            <Badge label={t(`status.${detail.status}`)} tone={statusTone} theme={theme} />
+          ) : null}
+          <Icon
+            name={expanded ? "ChevronUp" : "ChevronDown"}
+            size={14}
+            color={theme.colors.foregroundMuted}
+          />
+        </View>
+        {detail.appliesToHostId || detail.hostOnly ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <Badge label={formatScopeLabel(detail.scope, t)} tone="accent" theme={theme} />
-            <Badge label={formatCategoryLabel(detail.category, t)} theme={theme} />
-            <Badge
-              label={detail.origin === "explicit" ? t("origin.explicit") : t("origin.automatic")}
-              theme={theme}
-            />
             {detail.appliesToHostId ? (
               <Badge
                 label={t("card.appliesToHost", { host: detail.appliesToHostId })}
@@ -203,88 +215,87 @@ export function MemoryCard({
             {detail.hostOnly ? (
               <Badge label={t("card.hostOnly")} tone="warning" theme={theme} />
             ) : null}
-            {detail.status !== "active" ? (
-              <Badge label={t(`status.${detail.status}`)} tone={statusTone} theme={theme} />
+          </View>
+        ) : null}
+        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+          {detail.title}
+        </Text>
+        <Text
+          numberOfLines={expanded ? undefined : 2}
+          style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 19 }}
+        >
+          {detail.content}
+        </Text>
+      </Pressable>
+
+      {expanded ? (
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+            paddingTop: 4,
+            borderTopWidth: 1,
+            borderTopColor: theme.colors.border,
+          }}
+        >
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {detail.origin === "explicit" ? t("origin.explicit") : t("origin.automatic")} ·{" "}
+            {t("card.meta", {
+              sources: detail.sourceAgentIds.slice(0, 2).join(", "),
+              uses: detail.useCount,
+              helpful: detail.helpfulCount,
+            })}
+          </Text>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {canPromoteToProject && onPromoteToProject ? (
+              <ActionButton
+                label={t("card.promoteToProject")}
+                icon="ArrowUpRight"
+                tone="primary"
+                theme={theme}
+                onPress={() => onPromoteToProject(detail)}
+              />
+            ) : null}
+            {onFeedback && detail.status === "active" ? (
+              <>
+                <ActionButton
+                  label={t("card.helpful")}
+                  icon="ThumbsUp"
+                  theme={theme}
+                  onPress={() => onFeedback(detail.id, "helpful")}
+                />
+                <ActionButton
+                  label={t("card.outdated")}
+                  icon="Clock"
+                  theme={theme}
+                  onPress={() => onFeedback(detail.id, "outdated")}
+                />
+              </>
+            ) : null}
+            {onEdit ? (
+              <ActionButton
+                label={t("common.edit")}
+                icon="Pencil"
+                theme={theme}
+                onPress={() => onEdit(detail)}
+              />
+            ) : null}
+            {onDelete ? (
+              <ActionButton
+                label={t("common.delete")}
+                icon="Trash2"
+                tone="danger"
+                theme={theme}
+                onPress={() => onDelete(detail.id)}
+              />
             ) : null}
           </View>
         </View>
-      </View>
-
-      <Text
-        style={{
-          color: theme.colors.foreground,
-          fontSize: 13,
-          lineHeight: 19,
-        }}
-      >
-        {detail.content}
-      </Text>
-
-      <View
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: 8,
-          paddingTop: 4,
-          borderTopWidth: 1,
-          borderTopColor: theme.colors.border,
-        }}
-      >
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {t("card.meta", {
-            sources: detail.sourceAgentIds.slice(0, 2).join(", "),
-            uses: detail.useCount,
-            helpful: detail.helpfulCount,
-          })}
-        </Text>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-          {canPromoteToProject && onPromoteToProject ? (
-            <ActionButton
-              label={t("card.promoteToProject")}
-              icon="ArrowUpRight"
-              tone="primary"
-              theme={theme}
-              onPress={() => onPromoteToProject(detail)}
-            />
-          ) : null}
-          {onFeedback && detail.status === "active" ? (
-            <>
-              <ActionButton
-                label={t("card.helpful")}
-                icon="ThumbsUp"
-                theme={theme}
-                onPress={() => onFeedback(detail.id, "helpful")}
-              />
-              <ActionButton
-                label={t("card.outdated")}
-                icon="Clock"
-                theme={theme}
-                onPress={() => onFeedback(detail.id, "outdated")}
-              />
-            </>
-          ) : null}
-          {onEdit ? (
-            <ActionButton
-              label={t("common.edit")}
-              icon="Pencil"
-              theme={theme}
-              onPress={() => onEdit(detail)}
-            />
-          ) : null}
-          {onDelete ? (
-            <ActionButton
-              label={t("common.delete")}
-              icon="Trash2"
-              tone="danger"
-              theme={theme}
-              onPress={() => onDelete(detail.id)}
-            />
-          ) : null}
-        </View>
-      </View>
+      ) : null}
     </View>
   );
 }
@@ -385,7 +396,7 @@ export function MemoryEditorModal({
 
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
-  const [category, setCategory] = useState<MemoryCategory>("project");
+  const [kind, setKind] = useState<MemoryKind>("knowledge");
   const [keywordsText, setKeywordsText] = useState("");
   const [scopeType, setScopeType] = useState<MemoryScopeType>(defaultScope.type);
   const [scopeId, setScopeId] = useState(defaultScope.id ?? "");
@@ -397,7 +408,7 @@ export function MemoryEditorModal({
     if (initial) {
       setTitle(initial.title);
       setContent(initial.content);
-      setCategory(initial.category);
+      setKind(memoryKind(initial.category));
       setKeywordsText(initial.keywords.join(", "));
       setScopeType(initial.scope.type);
       setScopeId(initial.scope.id ?? "");
@@ -406,7 +417,7 @@ export function MemoryEditorModal({
     } else {
       setTitle("");
       setContent("");
-      setCategory(defaultScope.type === "global" ? "preference" : "project");
+      setKind(defaultScope.type === "global" ? "preference" : "knowledge");
       setKeywordsText("");
       setScopeType(defaultScope.type);
       setScopeId(defaultScope.id ?? "");
@@ -498,7 +509,7 @@ export function MemoryEditorModal({
       id: initial?.id,
       title: cleanTitle,
       content: cleanContent,
-      category,
+      category: categoryForKind(kind, initial?.category),
       keywords,
       scope: resolvedScope,
       hostOnly: resolvedScope.type === "workspace" ? initial?.hostOnly : hostOnly,
@@ -676,13 +687,14 @@ export function MemoryEditorModal({
               {t("editor.categoryLabel")}
             </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {MEMORY_CATEGORY_VALUES.map((item) => (
+              {MEMORY_KINDS.map((item) => (
                 <ActionButton
                   key={item}
-                  label={formatCategoryLabel(item, t)}
-                  tone={category === item ? "primary" : "default"}
+                  label={t(`category.${item}`)}
+                  tone={kind === item ? "primary" : "default"}
+                  accessibilityState={{ selected: kind === item }}
                   theme={theme}
-                  onPress={() => setCategory(item)}
+                  onPress={() => setKind(item)}
                 />
               ))}
             </View>

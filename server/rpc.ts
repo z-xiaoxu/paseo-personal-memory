@@ -27,7 +27,7 @@ import {
   updateSummaryRpc,
   type MemoryTimelineNotice,
 } from "../shared/contracts";
-import type { MemoryMode } from "../shared/memory-types";
+import { memoryKind, type MemoryMode } from "../shared/memory-types";
 import {
   MEMORY_AGENT_ID_METADATA_KEY,
   MEMORY_LOOKUP_METADATA_KEY,
@@ -461,15 +461,16 @@ export function registerMemoryRpcs(options: {
   server.handle(searchMemoriesRpc, async ({ query, scopeType, category, includeInactive }) => {
     const state = service.getState();
     let details = state.details;
-    if (!includeInactive) {
-      details = details.filter((d) => effectiveMemoryStatus(d) === "active");
-    }
     if (scopeType !== "all") {
       details = details.filter((d) => d.scope.type === scopeType);
     }
     if (category !== "all") {
-      details = details.filter((d) => d.category === category);
+      details = details.filter((d) => d.category === category || memoryKind(d.category) === category);
     }
+    // A validity deadline can pass before the next scheduled consolidation.
+    details = includeInactive
+      ? details.map((d) => ({ ...d, status: effectiveMemoryStatus(d) }))
+      : details.filter((d) => effectiveMemoryStatus(d) === "active");
 
     const trimmed = query.trim();
     if (!trimmed) {
